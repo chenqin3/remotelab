@@ -92,19 +92,15 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'POST' && req.url === '/api/sessions') {
     const payload = JSON.parse(body || '{}');
-    assert.equal(Array.isArray(payload.completionTargets), true);
-    assert.equal(payload.completionTargets.length, 1);
-    assert.equal(payload.completionTargets[0].type, 'email');
     sessionCreates.push(payload);
     res.writeHead(201, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ session: { id: 'sess_1' } }));
     return;
   }
 
-  if (req.method === 'POST' && req.url === '/api/sessions/sess_1/messages') {
+  if (req.method === 'POST' && /^\/api\/sessions\/[^/]+\/messages$/.test(req.url || '')) {
     const payload = JSON.parse(body || '{}');
-    assert.equal(payload.requestId.startsWith('mailbox_reply_'), true);
-    assert.match(payload.text, /Original email:/);
+    assert.match(payload.text, /User message:/);
     messageSubmissions.push(payload);
     res.writeHead(202, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
@@ -202,15 +198,18 @@ try {
     messageId: '<root-thread@example.com>',
   });
   assert.equal(sessionCreates.length, 1);
-  assert.equal(sessionCreates[0].appId, 'email');
-  assert.equal(sessionCreates[0].appName, 'Email');
+  assert.equal(sessionCreates[0].sourceId, 'email');
+  assert.equal(sessionCreates[0].sourceName, 'Email');
   assert.equal(sessionCreates[0].tool, 'claude');
+  assert.equal(sessionCreates[0].systemPrompt, 'Reply with plain text only.');
   assert.equal(sessionCreates[0].externalTriggerId, expectedThreadTriggerId);
   assert.equal(sessionCreates[0].completionTargets[0].inReplyTo, '<root-thread@example.com>');
   assert.equal(sessionCreates[0].completionTargets[0].references, '<root-thread@example.com>');
   assert.equal(sessionCreates[0].completionTargets[0].subject, 'Re: hello!');
   assert.match(messageSubmissions[0].text, /please take a response to test!/);
-  assert.match(messageSubmissions[0].text, /Prefer completeness, careful troubleshooting, and explicit resolution over speed or brevity\./);
+  assert.match(messageSubmissions[0].text, /^Inbound email\./);
+  assert.match(messageSubmissions[0].text, /User message:/);
+  assert.doesNotMatch(messageSubmissions[0].text, /Prefer completeness, careful troubleshooting/);
   assert.equal(messageSubmissions[0].tool, 'claude');
   assert.equal(messageSubmissions[0].model, 'claude-sonnet-4-5');
   assert.equal(messageSubmissions[0].thinking, true);
@@ -294,8 +293,6 @@ try {
   assert.equal(requests.length, 6);
   assert.equal(sessionCreates.length, 2);
   assert.equal(messageSubmissions.length, 2);
-  assert.equal(sessionCreates[1].appId, 'email');
-  assert.equal(sessionCreates[1].appName, 'Email');
   assert.equal(sessionCreates[1].tool, 'codex');
   assert.equal(sessionCreates[1].externalTriggerId, expectedThreadTriggerId);
   assert.equal(sessionCreates[1].completionTargets[0].inReplyTo, '<follow-up@example.com>');
@@ -383,8 +380,6 @@ try {
   assert.equal(requests.length, 9);
   assert.equal(sessionCreates.length, 3);
   assert.equal(messageSubmissions.length, 3);
-  assert.equal(sessionCreates[2].appId, 'email');
-  assert.equal(sessionCreates[2].appName, 'Email');
   assert.equal(sessionCreates[2].externalTriggerId, expectedThreadTriggerId);
   assert.equal(sessionCreates[2].completionTargets[0].inReplyTo, '<base64-follow-up@example.com>');
   assert.equal(sessionCreates[2].completionTargets[0].references, '<root-thread@example.com> <base64-follow-up@example.com>');
@@ -443,11 +438,345 @@ try {
   assert.equal(fourthSummary.failures.length, 0);
   assert.equal(sessionCreates.length, 4);
   assert.equal(messageSubmissions.length, 4);
-  assert.equal(sessionCreates[3].appId, 'email');
-  assert.equal(sessionCreates[3].appName, 'Email');
   assert.equal(sessionCreates[3].completionTargets[0].inReplyTo, '<blank-subject-thread@example.com>');
   assert.equal(sessionCreates[3].completionTargets[0].references, '<blank-subject-thread@example.com>');
   assert.equal(sessionCreates[3].completionTargets[0].subject, '', 'blank-subject replies should preserve an empty subject');
+
+  const inlinePngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2lmLcAAAAASUVORK5CYII=';
+  const imageIngested = ingestRawMessage(
+    [
+      'From: owner@example.com',
+      'To: rowan@example.com',
+      'Subject: Screenshot included',
+      'Message-ID: <image-thread@example.com>',
+      'Content-Type: multipart/mixed; boundary="image-boundary"',
+      '',
+      '--image-boundary',
+      'Content-Type: text/plain; charset="UTF-8"',
+      '',
+      'please inspect the attached screenshot.',
+      '--image-boundary',
+      'Content-Type: image/png; name="mail-shot.png"',
+      'Content-Transfer-Encoding: base64',
+      'Content-Disposition: attachment; filename="mail-shot.png"',
+      '',
+      inlinePngBase64,
+      '--image-boundary--',
+    ].join('\n'),
+    'image-thread.eml',
+    mailboxRoot,
+  );
+  const approvedImage = findQueueItem(imageIngested.id, mailboxRoot)?.item;
+  assert.equal(approvedImage?.queue, 'approved');
+  assert.equal(approvedImage?.content?.images?.length, 1);
+  assert.equal(approvedImage?.content?.images?.[0]?.originalName, 'mail-shot.png');
+
+  const fifthWorker = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(repoRoot, 'scripts', 'agent-mail-worker.mjs'), '--once', '--root', mailboxRoot], {
+      cwd: repoRoot,
+      env: { ...process.env, HOME: tempHome },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', reject);
+    child.on('exit', (code) => {
+      if (code !== 0) {
+        reject(new Error(stderr || `worker exited with ${code}`));
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+  });
+
+  const fifthSummary = JSON.parse(fifthWorker.stdout);
+  assert.equal(fifthSummary.processed, 1);
+  assert.equal(fifthSummary.failures.length, 0);
+  assert.equal(sessionCreates.length, 5);
+  assert.equal(messageSubmissions.length, 5);
+  assert.equal(messageSubmissions[4].attachments?.length, 1);
+  assert.equal(messageSubmissions[4].attachments[0].mimeType, 'image/png');
+  assert.equal(messageSubmissions[4].attachments[0].originalName, 'mail-shot.png');
+  assert.equal(messageSubmissions[4].attachments[0].data, inlinePngBase64);
+
+  const updatedImage = findQueueItem(approvedImage.id, mailboxRoot)?.item;
+  assert.equal(updatedImage?.status, 'processing_for_reply');
+  assert.equal(updatedImage?.automation?.status, 'processing_for_reply');
+
+  const pdfBase64 = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n', 'utf8').toString('base64');
+  const pdfIngested = ingestRawMessage(
+    [
+      'From: owner@example.com',
+      'To: rowan@example.com',
+      'Subject: PDF included',
+      'Message-ID: <pdf-thread@example.com>',
+      'Content-Type: multipart/mixed; boundary="pdf-boundary"',
+      '',
+      '--pdf-boundary',
+      'Content-Type: text/plain; charset="UTF-8"',
+      '',
+      'please inspect the attached pdf.',
+      '--pdf-boundary',
+      'Content-Type: application/pdf; name="spec.pdf"',
+      'Content-Transfer-Encoding: base64',
+      'Content-Disposition: attachment; filename="spec.pdf"',
+      '',
+      pdfBase64,
+      '--pdf-boundary--',
+    ].join('\n'),
+    'pdf-thread.eml',
+    mailboxRoot,
+  );
+  const approvedPdf = findQueueItem(pdfIngested.id, mailboxRoot)?.item;
+  assert.equal(approvedPdf?.queue, 'approved');
+  assert.equal(approvedPdf?.content?.attachments?.length, 1);
+  assert.equal(approvedPdf?.content?.attachments?.[0]?.mimeType, 'application/pdf');
+  assert.equal(approvedPdf?.content?.attachments?.[0]?.originalName, 'spec.pdf');
+
+  const sixthWorker = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(repoRoot, 'scripts', 'agent-mail-worker.mjs'), '--once', '--root', mailboxRoot], {
+      cwd: repoRoot,
+      env: { ...process.env, HOME: tempHome },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', reject);
+    child.on('exit', (code) => {
+      if (code !== 0) {
+        reject(new Error(stderr || `worker exited with ${code}`));
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+  });
+
+  const sixthSummary = JSON.parse(sixthWorker.stdout);
+  assert.equal(sixthSummary.processed, 1);
+  assert.equal(sixthSummary.failures.length, 0);
+  assert.equal(sessionCreates.length, 6);
+  assert.equal(messageSubmissions.length, 6);
+  assert.equal(messageSubmissions[5].attachments?.length, 1);
+  assert.equal(messageSubmissions[5].attachments[0].mimeType, 'application/pdf');
+  assert.equal(messageSubmissions[5].attachments[0].originalName, 'spec.pdf');
+  assert.equal(messageSubmissions[5].attachments[0].data, pdfBase64);
+
+  const updatedPdf = findQueueItem(approvedPdf.id, mailboxRoot)?.item;
+  assert.equal(updatedPdf?.status, 'processing_for_reply');
+  assert.equal(updatedPdf?.automation?.status, 'processing_for_reply');
+
+  requests.length = 0;
+  sessionCreates.length = 0;
+  messageSubmissions.length = 0;
+
+  const guestAuthDir = join(tempHome, '.remotelab', 'instances', 'trial6', 'config');
+  const guestAuthFile = join(guestAuthDir, 'auth.json');
+  mkdirSync(guestAuthDir, { recursive: true });
+  writeFileSync(guestAuthFile, JSON.stringify({
+    token: 'trial6-auth-token',
+  }, null, 2));
+  writeFileSync(join(tempHome, '.config', 'remotelab', 'guest-instances.json'), JSON.stringify([
+    {
+      name: 'trial6',
+      authFile: guestAuthFile,
+      localBaseUrl: `http://127.0.0.1:${port}`,
+    },
+  ], null, 2));
+
+  saveMailboxAutomation(mailboxRoot, {
+    allowlistAutoApprove: true,
+    chatBaseUrl: 'http://127.0.0.1:7690',
+    deliveryMode: 'session_only',
+    session: {
+      folder: '~',
+      tool: 'codex',
+      group: 'Mail',
+      description: 'Inbound email',
+      systemPrompt: '',
+    },
+  });
+
+  const routedIngested = ingestRawMessage(
+    [
+      'From: owner@example.com',
+      'To: rowan@example.com',
+      'Subject: route to trial6',
+      'Message-ID: <trial6-session@example.com>',
+      'Content-Type: text/plain; charset=UTF-8',
+      '',
+      'this should create a session in trial6 without an email reply.',
+    ].join('\n'),
+    'trial6-session.eml',
+    mailboxRoot,
+    {
+      text: 'this should create a session in trial6 without an email reply.',
+      envelope: {
+        rcptTo: 'rowan+trial6@example.com',
+      },
+    },
+  );
+  const approvedRouted = findQueueItem(routedIngested.id, mailboxRoot)?.item;
+  assert.equal(approvedRouted?.routing?.instanceName, 'trial6');
+
+  const sessionOnlyWorker = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(repoRoot, 'scripts', 'agent-mail-worker.mjs'), '--once', '--root', mailboxRoot], {
+      cwd: repoRoot,
+      env: { ...process.env, HOME: tempHome },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', reject);
+    child.on('exit', (code) => {
+      if (code !== 0) {
+        reject(new Error(stderr || `worker exited with ${code}`));
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+  });
+
+  const sessionOnlySummary = JSON.parse(sessionOnlyWorker.stdout);
+  assert.equal(sessionOnlySummary.processed, 1);
+  assert.equal(sessionOnlySummary.failures.length, 0);
+  assert.equal(requests.length, 3);
+  assert.equal(sessionCreates.length, 1);
+  assert.equal(messageSubmissions.length, 1);
+  assert.equal(sessionCreates[0].completionTargets, undefined);
+  assert.equal(messageSubmissions[0].requestId.startsWith('mailbox_session_'), true);
+  const loginRequest = requests.find((entry) => entry.method === 'GET' && entry.url.startsWith('/?token='));
+  assert.equal(new URL(loginRequest.url, 'http://127.0.0.1').searchParams.get('token'), 'trial6-auth-token');
+
+  const updatedRouted = findQueueItem(approvedRouted.id, mailboxRoot)?.item;
+  assert.equal(updatedRouted?.status, 'submitted_to_session');
+  assert.equal(updatedRouted?.automation?.status, 'submitted_to_session');
+  assert.equal(updatedRouted?.automation?.targetInstance, 'trial6');
+  assert.equal(updatedRouted?.automation?.targetBaseUrl, `http://127.0.0.1:${port}`);
+
+  requests.length = 0;
+  sessionCreates.length = 0;
+  messageSubmissions.length = 0;
+
+  const localPartMailboxRoot = join(tempHome, '.config', 'remotelab', 'agent-mailbox-local-part');
+  initializeMailbox({
+    rootDir: localPartMailboxRoot,
+    name: 'Rowan',
+    localPart: 'rowan',
+    domain: 'example.com',
+    allowEmails: ['owner@example.com'],
+    instanceAddressMode: 'local_part',
+  });
+  saveMailboxAutomation(localPartMailboxRoot, {
+    allowlistAutoApprove: true,
+    chatBaseUrl: 'http://127.0.0.1:7690',
+    deliveryMode: 'reply_email',
+    session: {
+      folder: '~',
+      tool: 'codex',
+      group: 'Mail',
+      description: 'Inbound email',
+      systemPrompt: '',
+    },
+  });
+
+  const trial1AuthDir = join(tempHome, '.remotelab', 'instances', 'trial1', 'config');
+  const trial1AuthFile = join(trial1AuthDir, 'auth.json');
+  mkdirSync(trial1AuthDir, { recursive: true });
+  writeFileSync(trial1AuthFile, JSON.stringify({
+    token: 'trial1-auth-token',
+  }, null, 2));
+  writeFileSync(join(tempHome, '.config', 'remotelab', 'guest-instances.json'), JSON.stringify([
+    {
+      name: 'trial1',
+      authFile: trial1AuthFile,
+      localBaseUrl: `http://127.0.0.1:${port}`,
+    },
+  ], null, 2));
+
+  const localPartIngested = ingestRawMessage(
+    [
+      'From: owner@example.com',
+      'To: rowan@example.com',
+      'Subject: route to trial1 direct mailbox',
+      'Message-ID: <trial1-direct@example.com>',
+      'Content-Type: text/plain; charset=UTF-8',
+      '',
+      'this should reply from the direct trial1 address.',
+    ].join('\n'),
+    'trial1-direct.eml',
+    localPartMailboxRoot,
+    {
+      text: 'this should reply from the direct trial1 address.',
+      envelope: {
+        rcptTo: 'trial1@example.com',
+      },
+    },
+  );
+  const approvedLocalPart = findQueueItem(localPartIngested.id, localPartMailboxRoot)?.item;
+  assert.equal(approvedLocalPart?.routing?.instanceName, 'trial1');
+  assert.equal(approvedLocalPart?.message?.effectiveToAddress, 'trial1@example.com');
+
+  const localPartWorker = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(repoRoot, 'scripts', 'agent-mail-worker.mjs'), '--once', '--root', localPartMailboxRoot], {
+      cwd: repoRoot,
+      env: { ...process.env, HOME: tempHome },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', reject);
+    child.on('exit', (code) => {
+      if (code !== 0) {
+        reject(new Error(stderr || `worker exited with ${code}`));
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+  });
+
+  const localPartSummary = JSON.parse(localPartWorker.stdout);
+  assert.equal(localPartSummary.processed, 1);
+  assert.equal(localPartSummary.failures.length, 0);
+  assert.equal(requests.length, 3);
+  assert.equal(sessionCreates.length, 1);
+  assert.equal(messageSubmissions.length, 1);
+  assert.equal(sessionCreates[0].completionTargets[0].from, 'trial1@example.com');
+  const localPartLoginRequest = requests.find((entry) => entry.method === 'GET' && entry.url.startsWith('/?token='));
+  assert.equal(new URL(localPartLoginRequest.url, 'http://127.0.0.1').searchParams.get('token'), 'trial1-auth-token');
+
+  const updatedLocalPart = findQueueItem(approvedLocalPart.id, localPartMailboxRoot)?.item;
+  assert.equal(updatedLocalPart?.status, 'processing_for_reply');
+  assert.equal(updatedLocalPart?.automation?.status, 'processing_for_reply');
+  assert.equal(updatedLocalPart?.automation?.targetInstance, 'trial1');
+  assert.equal(updatedLocalPart?.automation?.targetBaseUrl, `http://127.0.0.1:${port}`);
 } finally {
   server.close();
   rmSync(tempHome, { recursive: true, force: true });

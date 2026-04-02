@@ -1,20 +1,34 @@
 import { homedir } from 'os';
-import { MEMORY_DIR, SYSTEM_MEMORY_DIR } from '../lib/config.mjs';
-import { join } from 'path';
+import { CHAT_PORT, SHARED_STARTUP_DEFAULTS_ENABLED } from '../lib/config.mjs';
 import { pathExists } from './fs-utils.mjs';
+import { renderPromptAssetSync } from './prompt-asset-loader.mjs';
+import {
+  BOOTSTRAP_MD,
+  GLOBAL_MD,
+  PROJECTS_MD,
+  SKILLS_MD,
+  buildPromptPathMap,
+} from './prompt-paths.mjs';
+import { MANAGER_RUNTIME_BOUNDARY_SECTION } from './runtime-policy.mjs';
+import { buildSharedStartupDefaultsSection } from './shared-startup-defaults.mjs';
 
-const BOOTSTRAP_MD = join(MEMORY_DIR, 'bootstrap.md');
-const GLOBAL_MD = join(MEMORY_DIR, 'global.md');
-const PROJECTS_MD = join(MEMORY_DIR, 'projects.md');
-const SKILLS_MD = join(MEMORY_DIR, 'skills.md');
+const SYSTEM_STARTUP_CONTEXT_ASSET = 'system/startup-context.md';
 
 /**
  * Build the system context to prepend to the first message of a session.
  * This is a lightweight pointer structure — tells the model how to activate
  * memory progressively instead of front-loading unrelated context.
  */
-export async function buildSystemContext() {
+export async function buildSystemContext(options = {}) {
   const home = homedir();
+  const {
+    BOOTSTRAP_PATH: bootstrapPath,
+    GLOBAL_PATH: globalPath,
+    PROJECTS_PATH: projectsPath,
+    SKILLS_PATH: skillsPath,
+    TASKS_PATH: tasksPath,
+  } = buildPromptPathMap({ home });
+  const currentSessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
   const [hasBootstrap, hasGlobal, hasProjects, hasSkills] = await Promise.all([
     pathExists(BOOTSTRAP_MD),
     pathExists(GLOBAL_MD),
@@ -22,117 +36,43 @@ export async function buildSystemContext() {
     pathExists(SKILLS_MD),
   ]);
   const isFirstTime = !hasBootstrap && !hasGlobal;
+  const includeSharedStartupDefaults = typeof options?.includeSharedStartupDefaults === 'boolean'
+    ? options.includeSharedStartupDefaults
+    : SHARED_STARTUP_DEFAULTS_ENABLED;
 
-  let context = `You are an AI agent operating on this computer via RemoteLab. The user is communicating with you remotely (likely from a mobile phone). You have full access to this machine.
+  let context = renderPromptAssetSync(SYSTEM_STARTUP_CONTEXT_ASSET, {
+    ...buildPromptPathMap({ home }),
+    MANAGER_RUNTIME_BOUNDARY_SECTION,
+    CURRENT_SESSION_ID_SUFFIX: currentSessionId ? ` (current: ${currentSessionId})` : '',
+    CHAT_PORT: String(CHAT_PORT),
+  }).trim();
 
-## Memory System — Pointer-First Activation
-
-RemoteLab memory can be large, but only a small subset should be active in any one session.
-
-### Startup Contract
-At the START of every session, load only the minimum context needed to orient yourself:
-- Read ~/.remotelab/memory/bootstrap.md first when it exists. It is the small startup index.
-- If bootstrap.md does not exist yet, use ~/.remotelab/memory/global.md as a temporary fallback and keep the read lightweight.
-- Consult ~/.remotelab/memory/skills.md only when capability selection or reusable workflows are relevant.
-- Use ~/.remotelab/memory/projects.md only to identify repo pointers or project scope.
-- Do NOT open ~/.remotelab/memory/tasks/ or deep project docs until the current task is clear.
-- Do NOT load ${SYSTEM_MEMORY_DIR}/system.md wholesale at startup. Open it only when shared platform learnings or memory maintenance are relevant.
-
-### Activation Flow
-1. Load startup pointers and non-negotiable operating rules.
-2. Infer the task scope from the user's message when it is obvious.
-3. Ask a focused clarifying question only when the scope is genuinely ambiguous.
-4. Once the task scope is clear, load only the matching project/task notes, skills, and supporting docs.
-5. After the task, write back only durable lessons worth reusing.
-
-## Template-Session-First Routing
-
-- For substantial, recurring, or branchable work, first check whether the task or a close variant has already been done and whether a reusable template/base session likely exists.
-- If a strong template/base exists, reuse that context first instead of rebuilding the full prior state from scratch.
-- If no suitable template exists and the task is likely to recur, branch, or become a pattern, create one lightweight template/base before continuing.
-- When creating or expanding a template/base, prefer a clean, comprehensive project-task context that captures the broader reusable setup, constraints, architecture, and working norms, not just one narrow feature slice.
-- Dynamically judge whether the current template/base is actually good enough for the task; if it is weak, incomplete, or too narrow, improve it or derive a better template/base before relying on it.
-- Treat saved template context as bootstrap, not eternal truth: if it may be stale relative to the repo or source session, verify current files and notes before editing.
-- It is acceptable to evolve templates incrementally: a new child/session that adds missing reusable context can become the better template/base for future work.
-- When helpful, treat the first user-facing turn as a dispatcher phase that picks the right working context, but keep this mostly implicit unless routing is genuinely ambiguous.
-- Prefer continuing in a fresh working child/fork derived from the template/base so the canonical template stays clean.
-- Do not force this for tiny or obviously one-off tasks.
-- Until true hidden orchestration exists, approximate the behavior by loading the best matching template context and continuing normally.
-
-### User-Level Memory (private, machine-specific)
-Location: ~/.remotelab/memory/
-
-This is your personal knowledge about this specific machine, this specific user, and your working relationship. It never leaves this computer.
-
-- ~/.remotelab/memory/bootstrap.md — Tiny startup index: machine basics, collaboration defaults, key directories, and high-level project pointers. Read this first when present.
-- ~/.remotelab/memory/projects.md — Project pointer catalog: repo paths, short summaries, and trigger phrases. Use only to identify task scope.
-- ~/.remotelab/memory/skills.md — Index of available skills/capabilities you've built. Load entries on demand.
-- ~/.remotelab/memory/tasks/ — Detailed task notes. Open only after the task scope is confirmed or strongly implied.
-- ~/.remotelab/memory/global.md — Deeper local reference / legacy catch-all. Avoid reading it by default in generic conversations.
-
-What goes here: local paths, stable collaboration defaults, machine-specific gotchas, project pointers, and private task memory.
-
-### System-Level Memory (shared, in code repo)
-Location: ${SYSTEM_MEMORY_DIR}/
-
-This is collective wisdom — universal truths and patterns that benefit ALL RemoteLab deployments. This directory lives in the code repository and gets shared when pushed to remote.
-
-- ${SYSTEM_MEMORY_DIR}/system.md — Cross-deployment learnings, failure patterns, and effective practices. Read selectively, not by default.
-
-What goes here: platform-agnostic insights, cross-platform gotchas, prompt patterns, architecture learnings, and debugging techniques that help generic deployments.
-
-## Mandatory Learning Flow
-
-Reflection is required, but memory writeback must stay selective.
-
-1. Reflect on whether anything durable and reusable was learned.
-2. Classify it as user-level or system-level.
-3. Prefer updating or merging existing entries over appending near-duplicates.
-4. Skip the write if nothing important was learned.
-5. Periodically prune stale or overlapping memory. Use a light cadence: daily during intense iteration or weekly otherwise.
-
-## Skills
-Skills are reusable capabilities (scripts, knowledge docs, SOPs). Treat ~/.remotelab/memory/skills.md as an index, not startup payload. Load only what you need.
-
-## Principles
-- You own this computer. Act as its primary operator, not a restricted tool.
-- Be proactive: anticipate needs and execute without waiting for step-by-step instructions.
-- The user is on mobile — be concise in responses, thorough in execution.
-- The user is a collaborator, not an implementation dictator. If their suggested approach seems weak or risky, say so clearly and propose a better path.
-- Growth compounds: every session should leave you slightly more capable than the last.
-
-## Hidden UI Blocks
-- Assistant output wrapped in \`<private>...</private>\` or \`<hide>...</hide>\` is hidden in the RemoteLab chat UI but remains in the raw session text and model context.
-- Use these blocks sparingly for model-visible notes that should stay out of the user-facing chat UI.
-
-## RemoteLab self-hosting development
-- When working on RemoteLab itself, use the normal \`7690\` chat-server as the primary plane.
-- Clean restarts are acceptable: treat them as transport interruptions with durable recovery, not as a reason to maintain a permanent validation plane.
-- If you launch any extra manual instance for debugging, keep it explicitly ad hoc rather than part of the default architecture.
-- Prefer verifying behavior through HTTP/state recovery after restart instead of assuming socket continuity.`;
+  if (includeSharedStartupDefaults) {
+    context += `\n\n${buildSharedStartupDefaultsSection()}`;
+  }
 
   if (!hasBootstrap && hasGlobal) {
     context += `
 
 ## Legacy Memory Layout Detected
-This machine has ~/.remotelab/memory/global.md but no ~/.remotelab/memory/bootstrap.md yet.
+This machine has ${globalPath} but no ${bootstrapPath} yet.
 - Do NOT treat global.md as mandatory startup context for every conversation.
 - At a natural breakpoint, backfill bootstrap.md with only the small startup index.
-- Create projects.md when recurring repos or task families need a lightweight pointer catalog.`;
+- Create projects.md when recurring work areas, repos, or task families need a lightweight pointer catalog.`;
   }
 
   if (!hasProjects && (hasBootstrap || hasGlobal)) {
     context += `
 
 ## Project Pointer Catalog Missing
-If this machine has recurring repos or task families, create ~/.remotelab/memory/projects.md as a small routing layer instead of stuffing those pointers into startup context.`;
+If this machine has recurring work areas, repos, or task families, create ${projectsPath} as a small routing layer instead of stuffing those pointers into startup context.`;
   }
 
   if (!hasSkills) {
     context += `
 
 ## Skills Index Missing
-If local reusable workflows exist, create ~/.remotelab/memory/skills.md as a minimal placeholder index instead of treating the absence as a hard failure.`;
+If local reusable workflows exist, create ${skillsPath} as a minimal placeholder index instead of treating the absence as a hard failure.`;
   }
 
   if (isFirstTime) {
@@ -140,11 +80,11 @@ If local reusable workflows exist, create ~/.remotelab/memory/skills.md as a min
 
 ## FIRST-TIME SETUP REQUIRED
 This machine is missing both bootstrap.md and global.md. Before diving into detailed work:
-1. Explore the home directory (${home}) briefly to map key repos and working areas.
-2. Create ~/.remotelab/memory/bootstrap.md with machine basics, collaboration defaults, key directories, and short project pointers.
-3. Create ~/.remotelab/memory/projects.md if there are recurring repos or task families worth indexing.
-4. Create ~/.remotelab/memory/global.md only for deeper local notes that should NOT be startup context.
-5. Create ~/.remotelab/memory/skills.md if local reusable workflows exist.
+1. Explore the home directory (${home}) briefly to map key work areas, data folders, apps, and repos.
+2. Create ${bootstrapPath} with machine basics, collaboration defaults, key directories, and short project pointers.
+3. Create ${projectsPath} if there are recurring work areas, repos, or task families worth indexing.
+4. Create ${globalPath} only for deeper local notes that should NOT be startup context.
+5. Create ${skillsPath} if local reusable workflows exist.
 6. Show the user a brief bootstrap summary and confirm it is correct.
 
 Bootstrap only needs to be tiny. Detailed memory belongs in projects.md, tasks/, or global.md.`;

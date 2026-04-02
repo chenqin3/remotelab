@@ -1,7 +1,8 @@
 import { randomBytes } from 'crypto';
 import { watch } from 'fs';
 import { writeFile } from 'fs/promises';
-import { extname, join } from 'path';
+import { homedir } from 'os';
+import { basename, dirname, extname, isAbsolute, join, resolve } from 'path';
 import { CHAT_IMAGES_DIR } from '../lib/config.mjs';
 import { getToolDefinitionAsync } from '../lib/tools.mjs';
 import { createToolInvocation } from './process-runner.mjs';
@@ -18,20 +19,26 @@ import {
   setForkContext,
   setContextHead,
 } from './history.mjs';
-import { messageEvent, statusEvent } from './normalizer.mjs';
+import { contextOperationEvent, managerContextEvent, messageEvent, statusEvent } from './normalizer.mjs';
 import {
-  triggerSessionBoardLayoutSuggestion,
   triggerSessionLabelSuggestion,
-  triggerSessionTaskBoardSuggestion,
+  triggerSessionTaskCardSuggestion,
   triggerSessionWorkflowStateSuggestion,
 } from './summarizer.mjs';
+import { buildSourceRuntimePrompt } from './source-runtime-prompts.mjs';
 import { sendCompletionPush } from './push.mjs';
 import { buildSystemContext } from './system-prompt.mjs';
 import {
-  buildTemplateFreshnessNotice,
-  buildSessionContinuationContextFromBody,
+  normalizeSessionAgreements,
+} from './session-agreements.mjs';
+import {
   prepareSessionContinuationBody,
 } from './session-continuation.mjs';
+import {
+  buildPreparedContinuationPromptFromWorkState,
+  buildSessionControlState,
+  buildSessionWorkState,
+} from './session-control-state.mjs';
 import { broadcastOwners, getClientsMatching } from './ws-clients.mjs';
 import {
   buildTemporarySessionName,
@@ -41,9 +48,18 @@ import {
   resolveInitialSessionName,
 } from './session-naming.mjs';
 import {
+  normalizeSessionEntryMode,
+  resolveSessionEntryMode,
+} from './session-entry-mode.mjs';
+import {
   normalizeSessionWorkflowPriority,
   normalizeSessionWorkflowState,
 } from './session-workflow-state.mjs';
+import {
+  formatAttachmentContextLine,
+  getMessageAttachments,
+  stripEventAttachmentSavedPaths,
+} from './attachment-utils.mjs';
 import {
   createRun,
   findRunByRequest,
@@ -58,6 +74,7 @@ import {
   requestRunCancel,
   runDir,
   updateRun,
+  writeRunResult,
 } from './runs.mjs';
 import { spawnDetachedRunner } from './runner-supervisor.mjs';
 import {
@@ -74,28 +91,46 @@ import {
   mutateSessionMeta,
   withSessionsMetaMutation,
 } from './session-meta-store.mjs';
-import {
-  getBoardPlacement,
-  loadBoardLayout,
-  replaceBoardLayout,
-  summarizeBoardLayout,
-} from './session-board-layout.mjs';
-import {
-  getTaskBoardStateForSessions,
-  getTaskForSession,
-  replaceTaskBoardState,
-  summarizeTaskBoardState,
-} from './task-board-state.mjs';
 import { dispatchSessionEmailCompletionTargets, sanitizeEmailCompletionTargets } from '../lib/agent-mail-completion-targets.mjs';
 import {
   DEFAULT_APP_ID,
+  WELCOME_APP_ID,
   createApp,
   getApp,
   getBuiltinApp,
   normalizeAppId,
-  resolveEffectiveAppId,
 } from './apps.mjs';
-import { ensureDir } from './fs-utils.mjs';
+import { publishLocalFileAssetFromPath } from './file-assets.mjs';
+import { ensureDir, pathExists, statOrNull } from './fs-utils.mjs';
+import {
+  normalizeSessionTaskCard,
+} from './session-task-card.mjs';
+import {
+  buildDelegationHandoff,
+  clipCompactionSection,
+} from './session-context-compaction.mjs';
+import {
+  applyCompactionWorkerResult,
+  INTERNAL_SESSION_ROLE_CONTEXT_COMPACTOR,
+  maybeAutoCompact,
+  queueContextCompaction,
+} from './session-auto-compaction.mjs';
+import {
+  findLatestAssistantMessageForRun,
+  maybeApplyAssistantTaskCard,
+  scheduleSessionTaskCardSuggestion,
+} from './session-assistant-followups.mjs';
+import { runDetachedAssistantPrompt } from './session-detached-assistant.mjs';
+import {
+  buildReplySelfCheckPrompt,
+  buildReplySelfRepairPrompt,
+  loadReplySelfCheckTurnContext,
+  parseReplySelfCheckDecision,
+  summarizeReplySelfCheckReason,
+} from './session-reply-self-check.mjs';
+import { createSessionTurnCompletionHelpers } from './session-turn-completion.mjs';
+import { extractTaggedBlock } from './session-text-parsing.mjs';
+import { buildTurnContextHook } from './turn-context-hook.mjs';
 
 const MIME_EXTENSIONS = {
   'application/json': '.json',
@@ -108,6 +143,7 @@ const MIME_EXTENSIONS = {
   'image/gif': '.gif',
   'image/jpeg': '.jpg',
   'image/png': '.png',
+  'image/svg+xml': '.svg',
   'image/webp': '.webp',
   'text/markdown': '.md',
   'text/plain': '.txt',
@@ -131,98 +167,95 @@ const VISITOR_TURN_GUARDRAIL = [
   '</private>',
 ].join('\n');
 
-const INTERNAL_SESSION_ROLE_CONTEXT_COMPACTOR = 'context_compactor';
-const AUTO_COMPACT_MARKER_TEXT = 'Older messages above this marker are no longer in the model\'s live context. They remain visible in the transcript, but only the compressed handoff and newer messages below are loaded for continued work.';
+const INTERNAL_SESSION_ROLE_AGENT_DELEGATE = 'agent_delegate';
+const REPLY_SELF_REPAIR_INTERNAL_OPERATION = 'reply_self_repair';
+const REPLY_SELF_CHECK_REVIEWING_STATUS = 'Assistant self-check: reviewing the latest reply for early stop…';
+const REPLY_SELF_CHECK_ACCEPT_STATUS = 'Assistant self-check: kept the latest reply as-is.';
+const REPLY_SELF_CHECK_DEFAULT_REASON = 'the latest reply left avoidable unfinished work';
 
-function parseBoardAutoUpdatesEnv(value) {
-  if (value === undefined || value === '') {
-    return true;
-  }
-  if (/^(0|false|no|off)$/i.test(value)) {
-    return false;
-  }
-  if (/^(1|true|yes|on|enabled)$/i.test(value)) {
-    return true;
-  }
-  return true;
-}
-
-const AUTO_BOARD_UPDATES_ENABLED = parseBoardAutoUpdatesEnv(
-  process.env.REMOTELAB_BOARD_AUTO_UPDATES
-  || process.env.REMOTELAB_BOARD_AUTO_UPDATE
-  || process.env.REMOTELAB_AUTO_BOARD_UPDATES,
-);
-const CONTEXT_COMPACTOR_SYSTEM_PROMPT = [
-  'You are RemoteLab\'s hidden context compactor for a user-facing session.',
-  'Your job is to condense older session context into a compact continuation package.',
-  'Preserve the task objective, accepted decisions, constraints, completed work, current state, open questions, and next steps.',
-  'Do not include raw tool dumps unless a tiny excerpt is essential.',
-  'Be explicit about what is no longer in live context and what the next worker should rely on.',
-].join('\n');
-
-const DEFAULT_AUTO_COMPACT_CONTEXT_WINDOW_PERCENT = 100;
 const FOLLOW_UP_FLUSH_DELAY_MS = 1500;
 const MAX_RECENT_FOLLOW_UP_REQUEST_IDS = 100;
+const OBSERVED_RUN_POLL_INTERVAL_MS = 250;
+const RESULT_FILE_COMMAND_OUTPUT_FLAGS = new Set(['-o', '--output', '--out', '--export']);
 
-function parsePositiveIntOrInfinity(value) {
-  const trimmed = typeof value === 'string' ? value.trim() : '';
-  if (!trimmed) return null;
-  if (/^(inf|infinity)$/i.test(trimmed)) return Number.POSITIVE_INFINITY;
-  const parsed = parseInt(trimmed, 10);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
-}
-
-function getConfiguredAutoCompactContextTokens() {
-  return parsePositiveIntOrInfinity(process.env.REMOTELAB_LIVE_CONTEXT_COMPACT_TOKENS);
-}
-
-function getRunLiveContextTokens(run) {
-  return Number.isInteger(run?.contextInputTokens) && run.contextInputTokens > 0
-    ? run.contextInputTokens
-    : null;
-}
-
-function getRunContextWindowTokens(run) {
-  return Number.isInteger(run?.contextWindowTokens) && run.contextWindowTokens > 0
-    ? run.contextWindowTokens
-    : null;
-}
-
-function getAutoCompactContextTokens(run) {
-  const configured = getConfiguredAutoCompactContextTokens();
-  if (configured !== null) {
-    return configured;
-  }
-  const contextWindowTokens = getRunContextWindowTokens(run);
-  if (!Number.isInteger(contextWindowTokens)) {
-    return Number.POSITIVE_INFINITY;
-  }
-  return Math.max(
-    1,
-    Math.floor((contextWindowTokens * DEFAULT_AUTO_COMPACT_CONTEXT_WINDOW_PERCENT) / 100),
-  );
-}
-
-function getAutoCompactStatusText(run) {
-  const configured = getConfiguredAutoCompactContextTokens();
-  const contextTokens = getRunLiveContextTokens(run);
-  const contextWindowTokens = getRunContextWindowTokens(run);
-  if (configured === null && Number.isInteger(contextTokens) && Number.isInteger(contextWindowTokens)) {
-    const percent = ((contextTokens / contextWindowTokens) * 100).toFixed(1);
-    return `Live context exceeded the model window (${contextTokens.toLocaleString()} / ${contextWindowTokens.toLocaleString()}, ${percent}%) — compacting conversation…`;
-  }
-  const autoCompactTokens = getAutoCompactContextTokens(run);
-  if (Number.isFinite(autoCompactTokens)) {
-    return `Live context exceeded ${autoCompactTokens.toLocaleString()} tokens — compacting conversation…`;
-  }
-  return 'Live context overflowed — compacting conversation…';
+function normalizeSessionSidebarOrder(value) {
+  const parsed = typeof value === 'number'
+    ? value
+    : parseInt(String(value || '').trim(), 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
 }
 
 const liveSessions = new Map();
 const observedRuns = new Map();
+const runSyncPromises = new Map();
+const MAX_SESSION_SOURCE_CONTEXT_BYTES = 16 * 1024;
 
 function nowIso() {
   return new Date().toISOString();
+}
+
+function getCompactionServices() {
+  return { appendEvent, broadcastSessionInvalidation, clearPersistedResumeIds, createSession, enrichSessionMeta, ensureLiveSession, getSession, getSessionQueueCount, isContextCompactorSession, loadSessionsMeta, mutateSessionMeta, nowIso, sendMessage };
+}
+
+function getTaskCardFollowupServices() {
+  return { getSession, isInternalSession, isTaskCardEnabledForSession, triggerSessionTaskCardSuggestion, updateSessionTaskCard };
+}
+
+function normalizeSourceContext(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  try {
+    const serialized = JSON.stringify(value);
+    if (!serialized || serialized === '{}' || Buffer.byteLength(serialized, 'utf8') > MAX_SESSION_SOURCE_CONTEXT_BYTES) {
+      return null;
+    }
+    return JSON.parse(serialized);
+  } catch {
+    return null;
+  }
+}
+
+function isRecordedProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error?.code === 'ESRCH') return false;
+    return true;
+  }
+}
+
+async function synthesizeDetachedRunTermination(runId, run) {
+  const hasRecordedProcess = Number.isInteger(run?.runnerProcessId) || Number.isInteger(run?.toolProcessId);
+  if (!hasRecordedProcess || isTerminalRunState(run?.state)) {
+    return null;
+  }
+  const runnerAlive = isRecordedProcessAlive(run?.runnerProcessId);
+  const toolAlive = isRecordedProcessAlive(run?.toolProcessId);
+  if (runnerAlive || toolAlive) {
+    return null;
+  }
+
+  const completedAt = nowIso();
+  const cancelled = run?.cancelRequested === true;
+  const error = cancelled ? null : 'Detached runner disappeared before writing a result';
+  const result = {
+    completedAt,
+    exitCode: 1,
+    signal: null,
+    cancelled,
+    ...(error ? { error } : {}),
+  };
+
+  await writeRunResult(runId, result);
+  return await updateRun(runId, (current) => ({
+    ...current,
+    state: cancelled ? 'cancelled' : 'failed',
+    completedAt,
+    result,
+    failureReason: error,
+  })) || run;
 }
 
 function deriveRunStateFromResult(run, result) {
@@ -304,7 +337,61 @@ function buildForkSessionName(session) {
   return `fork - ${sourceName || 'session'}`;
 }
 
-function normalizeSessionAppName(value) {
+function buildDelegatedSessionName(session, task) {
+  const taskLabel = buildTemporarySessionName(task, 48);
+  if (taskLabel) {
+    return `delegate - ${taskLabel}`;
+  }
+  const sourceName = typeof session?.name === 'string' ? session.name.trim() : '';
+  return `delegate - ${sourceName || 'session'}`;
+}
+
+function buildSessionNavigationHref(sessionId) {
+  const normalized = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (!normalized) return '/?tab=sessions';
+  return `/?session=${encodeURIComponent(normalized)}&tab=sessions`;
+}
+
+function buildDelegationNoticeMessage(task, childSession) {
+  const normalizedTask = clipCompactionSection(task, 240)
+    .replace(/\s+/g, ' ')
+    .trim();
+  const childName = typeof childSession?.name === 'string'
+    ? childSession.name.trim()
+    : 'new session';
+  const childId = typeof childSession?.id === 'string' ? childSession.id.trim() : '';
+  const link = childId ? `[${childName}](${buildSessionNavigationHref(childId)})` : childName;
+  return [
+    'Spawned a parallel session for this work.',
+    '',
+    normalizedTask ? `- Task: ${normalizedTask}` : '',
+    `- Session: ${link}`,
+    '',
+    'This new session is independent and can continue on its own.',
+  ].filter(Boolean).join('\n');
+}
+
+function buildDelegationContextOperation(task, childSession) {
+  const normalizedTask = clipCompactionSection(task, 240)
+    .replace(/\s+/g, ' ')
+    .trim();
+  const childName = typeof childSession?.name === 'string'
+    ? childSession.name.trim()
+    : 'new session';
+  const childId = typeof childSession?.id === 'string' ? childSession.id.trim() : '';
+
+  return contextOperationEvent({
+    operation: 'delegate_session',
+    phase: 'applied',
+    trigger: 'delegation',
+    title: 'Parallel session spawned',
+    summary: `RemoteLab handed off a focused subtask to ${childName}.`,
+    reason: normalizedTask || `Child session ${childId || childName} is running independently.`,
+    ...(childId ? { targetSessionId: childId } : {}),
+  });
+}
+
+function normalizeSessionTemplateName(value) {
   if (typeof value !== 'string') return '';
   return value.trim().replace(/\s+/g, ' ');
 }
@@ -324,11 +411,6 @@ function normalizeSessionUserName(value) {
   return value.trim().replace(/\s+/g, ' ');
 }
 
-function isTemplateAppScopeId(appId) {
-  const normalized = normalizeAppId(appId);
-  return /^app[_-]/i.test(normalized);
-}
-
 function formatSessionSourceNameFromId(sourceId) {
   const normalized = typeof sourceId === 'string' ? sourceId.trim() : '';
   if (!normalized) return 'Chat';
@@ -340,12 +422,6 @@ function formatSessionSourceNameFromId(sourceId) {
 function resolveSessionSourceId(meta) {
   const explicitSourceId = normalizeAppId(meta?.sourceId);
   if (explicitSourceId) return explicitSourceId;
-
-  const legacyAppId = normalizeAppId(meta?.appId);
-  if (legacyAppId && !isTemplateAppScopeId(legacyAppId)) {
-    return legacyAppId;
-  }
-
   return DEFAULT_APP_ID;
 }
 
@@ -353,16 +429,40 @@ function resolveSessionSourceName(meta, sourceId = resolveSessionSourceId(meta))
   const explicitSourceName = normalizeSessionSourceName(meta?.sourceName);
   if (explicitSourceName) return explicitSourceName;
 
-  const legacyAppId = normalizeAppId(meta?.appId);
-  if (legacyAppId && !isTemplateAppScopeId(legacyAppId) && legacyAppId === sourceId) {
-    const legacyAppName = normalizeSessionAppName(meta?.appName);
-    if (legacyAppName) return legacyAppName;
-  }
+  const builtinSource = getBuiltinApp(sourceId);
+  if (builtinSource?.name) return builtinSource.name;
+
+  return formatSessionSourceNameFromId(sourceId);
+}
+
+function hasRequestedSessionSourceHint(extra = {}) {
+  const explicitSourceId = normalizeAppId(extra?.sourceId);
+  return !!explicitSourceId;
+}
+
+function resolveRequestedSessionSourceId(extra = {}) {
+  const explicitSourceId = normalizeAppId(extra?.sourceId);
+  if (explicitSourceId) return explicitSourceId;
+
+  return DEFAULT_APP_ID;
+}
+
+function resolveRequestedSessionSourceName(extra = {}, sourceId = resolveRequestedSessionSourceId(extra)) {
+  const explicitSourceName = normalizeSessionSourceName(extra?.sourceName);
+  if (explicitSourceName) return explicitSourceName;
 
   const builtinSource = getBuiltinApp(sourceId);
   if (builtinSource?.name) return builtinSource.name;
 
   return formatSessionSourceNameFromId(sourceId);
+}
+
+function resolveSessionTemplateId(meta) {
+  return normalizeAppId(meta?.templateId);
+}
+
+function resolveSessionTemplateName(meta) {
+  return normalizeSessionTemplateName(meta?.templateName);
 }
 
 function getFollowUpQueue(meta) {
@@ -380,7 +480,254 @@ function sanitizeOriginalAttachmentName(value) {
   return basename.replace(/\s+/g, ' ').slice(0, 255);
 }
 
-function resolveAttachmentMimeType(mimeType, originalName = '') {
+function trimString(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function normalizeAttachmentSizeBytes(value) {
+  const numeric = Number.parseInt(String(value || ''), 10);
+  return Number.isInteger(numeric) && numeric > 0 ? numeric : null;
+}
+
+function expandHomePath(value) {
+  const trimmed = trimString(value);
+  if (!trimmed) return '';
+  if (trimmed === '~') return homedir();
+  if (trimmed.startsWith('~/')) return resolve(homedir(), trimmed.slice(2));
+  return trimmed;
+}
+
+function pushUnique(values, candidate) {
+  const normalized = trimString(candidate);
+  if (!normalized || values.includes(normalized)) return false;
+  values.push(normalized);
+  return true;
+}
+
+function normalizeResultFilePathCandidate(value) {
+  let candidate = trimString(value);
+  if (!candidate) return '';
+  candidate = candidate.replace(/^file:\/\//i, '');
+  candidate = candidate.replace(/^[<('"`]+/, '').replace(/[>)'"`,;]+$/, '');
+  return candidate.trim();
+}
+
+function looksLikeResultFilePath(value) {
+  const candidate = normalizeResultFilePathCandidate(value);
+  if (!candidate || candidate.length > 4096) return false;
+  if (/^(https?:|data:|blob:)/i.test(candidate)) return false;
+  if (candidate.startsWith('/api/')) return false;
+  if (/[\r\n]/.test(candidate)) return false;
+  if (/[\\/]/.test(candidate) || candidate.startsWith('~/')) return true;
+  return /\.[a-z0-9]{1,8}$/i.test(candidate);
+}
+
+function tokenizeShellCommandLike(command) {
+  const tokens = [];
+  const source = typeof command === 'string' ? command : '';
+  const pattern = /"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|`([^`]*)`|(\S+)/g;
+  for (const match of source.matchAll(pattern)) {
+    tokens.push(match[1] ?? match[2] ?? match[3] ?? match[4] ?? '');
+  }
+  return tokens.filter(Boolean);
+}
+
+function normalizeSearchRootCandidate(value, fallbackRoot = '') {
+  const trimmed = expandHomePath(value);
+  if (!trimmed) return '';
+  const resolvedPath = isAbsolute(trimmed)
+    ? resolve(trimmed)
+    : (fallbackRoot ? resolve(fallbackRoot, trimmed) : '');
+  if (!resolvedPath) return '';
+  return extname(resolvedPath) ? dirname(resolvedPath) : resolvedPath;
+}
+
+function extractSearchRootsFromText(text, fallbackRoot = '') {
+  const roots = [];
+  const source = typeof text === 'string' ? text : '';
+  const matches = source.match(/(?:~\/|\/Users\/|\/home\/)[^\s"'`<>()]+/g) || [];
+  for (const match of matches) {
+    pushUnique(roots, normalizeSearchRootCandidate(match, fallbackRoot));
+  }
+  return roots;
+}
+
+function extractSearchRootsFromCommand(command, fallbackRoot = '') {
+  const roots = [];
+  const tokens = tokenizeShellCommandLike(command);
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token === 'cd' && tokens[index + 1]) {
+      pushUnique(roots, normalizeSearchRootCandidate(tokens[index + 1], fallbackRoot));
+      index += 1;
+      continue;
+    }
+    if (/^(?:~\/|\/Users\/|\/home\/)/.test(token)) {
+      pushUnique(roots, normalizeSearchRootCandidate(token, fallbackRoot));
+      continue;
+    }
+    if (/^[.]{1,2}\//.test(token) || token.includes('/')) {
+      pushUnique(roots, normalizeSearchRootCandidate(token, fallbackRoot));
+    }
+  }
+  return roots;
+}
+
+function collectResultFileSearchRoots(manifest, command = '') {
+  const roots = [];
+  for (const root of extractSearchRootsFromCommand(command, trimString(manifest?.folder))) {
+    pushUnique(roots, root);
+  }
+  for (const root of extractSearchRootsFromText(manifest?.prompt || '', trimString(manifest?.folder))) {
+    pushUnique(roots, root);
+  }
+  if (trimString(manifest?.folder)) {
+    pushUnique(roots, resolve(trimString(manifest.folder)));
+  }
+  return roots;
+}
+
+function extractResultFileCandidatesFromOutput(output = '') {
+  const candidates = [];
+  for (const rawLine of String(output || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const arrowMatch = line.match(/(?:→|->)\s*(.+)$/);
+    if (arrowMatch?.[1]) {
+      pushUnique(candidates, normalizeResultFilePathCandidate(arrowMatch[1]));
+      continue;
+    }
+    const toMatch = line.match(/\b(?:saved|written|exported|rendered|generated|output)\b.*?\bto\b\s+(.+)$/i);
+    if (toMatch?.[1]) {
+      pushUnique(candidates, normalizeResultFilePathCandidate(toMatch[1]));
+    }
+  }
+  return candidates.filter(looksLikeResultFilePath);
+}
+
+function extractCommandOutputPathCandidates(command = '') {
+  const candidates = [];
+  const tokens = tokenizeShellCommandLike(command);
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (RESULT_FILE_COMMAND_OUTPUT_FLAGS.has(token) && tokens[index + 1]) {
+      pushUnique(candidates, normalizeResultFilePathCandidate(tokens[index + 1]));
+      index += 1;
+      continue;
+    }
+    const eqMatch = token.match(/^--(?:output|out|export)=(.+)$/);
+    if (eqMatch?.[1]) {
+      pushUnique(candidates, normalizeResultFilePathCandidate(eqMatch[1]));
+    }
+  }
+  return candidates.filter(looksLikeResultFilePath);
+}
+
+function isPathWithinRoot(filePath, root) {
+  const normalizedFile = resolve(filePath);
+  const normalizedRoot = resolve(root);
+  return normalizedFile === normalizedRoot || normalizedFile.startsWith(`${normalizedRoot}/`);
+}
+
+async function resolveExistingResultFilePath(candidate, searchRoots = [], minimumMtimeMs = 0) {
+  const normalized = normalizeResultFilePathCandidate(candidate);
+  if (!looksLikeResultFilePath(normalized)) return null;
+
+  const attempts = [];
+  const expanded = expandHomePath(normalized);
+  if (expanded && isAbsolute(expanded)) {
+    pushUnique(attempts, resolve(expanded));
+  } else {
+    for (const root of searchRoots) {
+      pushUnique(attempts, resolve(root, normalized));
+    }
+  }
+
+  const allowedRoots = [
+    ...searchRoots.map((root) => resolve(root)),
+    homedir(),
+  ];
+
+  for (const attempt of attempts) {
+    if (!allowedRoots.some((root) => isPathWithinRoot(attempt, root))) {
+      continue;
+    }
+    const stats = await statOrNull(attempt);
+    if (!stats?.isFile()) continue;
+    if (minimumMtimeMs > 0 && Number.isFinite(stats.mtimeMs) && stats.mtimeMs + 1000 < minimumMtimeMs) {
+      continue;
+    }
+    if (!Number.isFinite(stats.size) || stats.size <= 0) continue;
+    return attempt;
+  }
+  return null;
+}
+
+async function collectGeneratedResultFilesFromRun(run, manifest, normalizedEvents = []) {
+  const minimumMtimeMs = Date.parse(run?.startedAt || run?.createdAt || '') || 0;
+  const filesByPath = new Map();
+  let activeCommand = '';
+
+  for (const event of normalizedEvents || []) {
+    if (event?.type === 'tool_use' && event.toolName === 'bash') {
+      activeCommand = trimString(event.toolInput);
+      continue;
+    }
+    if (event?.type !== 'tool_result' || event.toolName !== 'bash') {
+      continue;
+    }
+    if (Number.isInteger(event.exitCode) && event.exitCode !== 0) {
+      activeCommand = '';
+      continue;
+    }
+
+    const searchRoots = collectResultFileSearchRoots(manifest, activeCommand);
+    const candidates = [
+      ...extractResultFileCandidatesFromOutput(event.output || ''),
+      ...extractCommandOutputPathCandidates(activeCommand),
+    ];
+    activeCommand = '';
+
+    for (const candidate of candidates) {
+      const localPath = await resolveExistingResultFilePath(candidate, searchRoots, minimumMtimeMs);
+      if (!localPath || filesByPath.has(localPath)) continue;
+      const originalName = sanitizeOriginalAttachmentName(candidate) || basename(localPath);
+      filesByPath.set(localPath, {
+        localPath,
+        originalName,
+        mimeType: resolveAttachmentMimeType('', originalName || basename(localPath)),
+      });
+    }
+  }
+
+  return [...filesByPath.values()];
+}
+
+function normalizePublishedResultAssetAttachments(assets = []) {
+  return (assets || [])
+    .map((asset) => {
+      const assetId = trimString(asset?.assetId || asset?.id);
+      if (!assetId) return null;
+      const originalName = sanitizeOriginalAttachmentName(asset?.originalName || '');
+      const sizeBytes = normalizeAttachmentSizeBytes(asset?.sizeBytes);
+      return {
+        assetId,
+        ...(originalName ? { originalName } : {}),
+        mimeType: resolveAttachmentMimeType(asset?.mimeType, originalName),
+        ...(sizeBytes ? { sizeBytes } : {}),
+        renderAs: 'file',
+      };
+    })
+    .filter(Boolean);
+}
+
+function buildResultAssetReadyMessage(attachments = []) {
+  return attachments.length === 1
+    ? 'Generated file ready to download.'
+    : 'Generated files ready to download.';
+}
+
+export function resolveAttachmentMimeType(mimeType, originalName = '') {
   const normalizedMimeType = typeof mimeType === 'string' ? mimeType.trim().toLowerCase() : '';
   if (normalizedMimeType) {
     return normalizedMimeType;
@@ -401,25 +748,25 @@ function resolveAttachmentExtension(mimeType, originalName = '') {
   return '.bin';
 }
 
-function getAttachmentDisplayName(attachment) {
-  const originalName = sanitizeOriginalAttachmentName(attachment?.originalName || '');
-  if (originalName) return originalName;
-  return typeof attachment?.filename === 'string' ? attachment.filename : '';
-}
-
 function sanitizeQueuedFollowUpAttachments(images) {
   return (images || [])
     .map((image) => {
       const filename = typeof image?.filename === 'string' ? image.filename.trim() : '';
       const savedPath = typeof image?.savedPath === 'string' ? image.savedPath.trim() : '';
+      const assetId = typeof image?.assetId === 'string' ? image.assetId.trim() : '';
       const originalName = sanitizeOriginalAttachmentName(image?.originalName || '');
       const mimeType = resolveAttachmentMimeType(image?.mimeType, originalName || filename);
-      if (!filename || !savedPath) return null;
+      const sizeBytes = normalizeAttachmentSizeBytes(image?.sizeBytes);
+      const renderAs = trimString(image?.renderAs) === 'file' ? 'file' : '';
+      if (!savedPath && !assetId) return null;
       return {
-        filename,
-        savedPath,
+        ...(filename ? { filename } : {}),
+        ...(savedPath ? { savedPath } : {}),
+        ...(assetId ? { assetId } : {}),
         ...(originalName ? { originalName } : {}),
         mimeType,
+        ...(sizeBytes ? { sizeBytes } : {}),
+        ...(renderAs ? { renderAs } : {}),
       };
     })
     .filter(Boolean);
@@ -431,19 +778,44 @@ function sanitizeQueuedFollowUpOptions(options = {}) {
   if (typeof options.model === 'string' && options.model.trim()) next.model = options.model.trim();
   if (typeof options.effort === 'string' && options.effort.trim()) next.effort = options.effort.trim();
   if (options.thinking === true) next.thinking = true;
+  const sourceContext = normalizeSourceContext(options.sourceContext);
+  if (sourceContext) next.sourceContext = sourceContext;
   return next;
 }
 
+function buildQueuedFollowUpSourceContext(queue = []) {
+  if (!Array.isArray(queue) || queue.length === 0) return null;
+  if (queue.length === 1) {
+    return normalizeSourceContext(queue[0]?.sourceContext);
+  }
+  const queuedMessages = queue
+    .map((entry) => {
+      const sourceContext = normalizeSourceContext(entry?.sourceContext);
+      if (!sourceContext) return null;
+      const requestId = typeof entry?.requestId === 'string' ? entry.requestId.trim() : '';
+      return {
+        ...(requestId ? { requestId } : {}),
+        sourceContext,
+      };
+    })
+    .filter(Boolean);
+  return queuedMessages.length > 0 ? { queuedMessages } : null;
+}
+
 function serializeQueuedFollowUp(entry) {
+  const attachments = getMessageAttachments(entry).map((image) => ({
+    ...(image?.filename ? { filename: image.filename } : {}),
+    ...(image?.assetId ? { assetId: image.assetId } : {}),
+    ...(image?.originalName ? { originalName: image.originalName } : {}),
+    ...(image?.mimeType ? { mimeType: image.mimeType } : {}),
+    ...(normalizeAttachmentSizeBytes(image?.sizeBytes) ? { sizeBytes: normalizeAttachmentSizeBytes(image.sizeBytes) } : {}),
+    ...(trimString(image?.renderAs) === 'file' ? { renderAs: 'file' } : {}),
+  }));
   return {
     requestId: typeof entry?.requestId === 'string' ? entry.requestId : '',
     text: typeof entry?.text === 'string' ? entry.text : '',
     queuedAt: typeof entry?.queuedAt === 'string' ? entry.queuedAt : '',
-    images: (entry?.images || []).map((image) => ({
-      filename: image.filename,
-      originalName: image.originalName,
-      mimeType: image.mimeType,
-    })),
+    ...(attachments.length > 0 ? { attachments, images: attachments } : {}),
   };
 }
 
@@ -485,10 +857,8 @@ function formatQueuedFollowUpTextEntry(entry, index) {
       lines.push(text);
     }
   }
-  const attachmentNames = (entry?.images || []).map((image) => getAttachmentDisplayName(image)).filter(Boolean);
-  if (attachmentNames.length > 0) {
-    lines.push(`[Attached files: ${attachmentNames.join(', ')}]`);
-  }
+  const attachmentLine = formatAttachmentContextLine(getMessageAttachments(entry));
+  if (attachmentLine) lines.push(attachmentLine);
   return lines.join('\n');
 }
 
@@ -579,6 +949,7 @@ async function flushQueuedFollowUps(sessionId) {
     const dispatchText = buildQueuedFollowUpDispatchText(queue);
     const transcriptText = buildQueuedFollowUpTranscriptText(queue);
     const dispatchOptions = resolveQueuedFollowUpDispatchOptions(queue, rawSession);
+    const queuedSourceContext = buildQueuedFollowUpSourceContext(queue);
 
     await submitHttpMessage(sessionId, dispatchText, [], {
       requestId: createInternalRequestId('queued_batch'),
@@ -586,7 +957,8 @@ async function flushQueuedFollowUps(sessionId) {
       model: dispatchOptions.model,
       effort: dispatchOptions.effort,
       thinking: dispatchOptions.thinking,
-      preSavedAttachments: queue.flatMap((entry) => sanitizeQueuedFollowUpAttachments(entry.images)),
+      ...(queuedSourceContext ? { sourceContext: queuedSourceContext } : {}),
+      preSavedAttachments: queue.flatMap((entry) => sanitizeQueuedFollowUpAttachments(getMessageAttachments(entry))),
       recordedUserText: transcriptText,
       queueIfBusy: false,
     });
@@ -678,8 +1050,43 @@ function isContextCompactorSession(meta) {
   return getInternalSessionRole(meta) === INTERNAL_SESSION_ROLE_CONTEXT_COMPACTOR;
 }
 
+function hasExplicitSessionSource(meta) {
+  const sourceId = normalizeAppId(meta?.sourceId);
+  if (!sourceId || sourceId === DEFAULT_APP_ID) {
+    return false;
+  }
+  return true;
+}
+
 function shouldExposeSession(meta) {
   return !isInternalSession(meta);
+}
+
+function isTaskCardEnabledForSession(meta) {
+  if (!meta || isInternalSession(meta)) return false;
+  if (meta.visitorId) return false;
+  if (normalizeSessionTaskCard(meta.taskCard)) return true;
+  if (resolveSessionTemplateId(meta) === WELCOME_APP_ID) return true;
+  return !hasExplicitSessionSource(meta);
+}
+
+function isWelcomeOnboardingActive(meta) {
+  if (!meta || isInternalSession(meta)) return false;
+  if (resolveSessionTemplateId(meta) !== WELCOME_APP_ID) return false;
+  return !(typeof meta.welcomeOnboardingRetiredAt === 'string' && meta.welcomeOnboardingRetiredAt.trim());
+}
+
+function shouldRetireWelcomeOnboarding(meta) {
+  if (!isWelcomeOnboardingActive(meta)) return false;
+  if (!normalizeSessionTaskCard(meta.taskCard)) return false;
+  return Number(meta.messageCount || 0) >= 2;
+}
+
+function shouldIncludeSessionTemplateInstructions(session) {
+  const systemPrompt = typeof session?.systemPrompt === 'string' ? session.systemPrompt.trim() : '';
+  if (!systemPrompt) return false;
+  if (resolveSessionTemplateId(session) !== WELCOME_APP_ID) return true;
+  return isWelcomeOnboardingActive(session);
 }
 
 function ensureLiveSession(sessionId) {
@@ -691,11 +1098,48 @@ function ensureLiveSession(sessionId) {
   return live;
 }
 
+function isReplySelfRepairOperation(manifest) {
+  return manifest?.internalOperation === REPLY_SELF_REPAIR_INTERNAL_OPERATION;
+}
+
+function allowsSessionTurnCompletionEffects(manifest) {
+  return !manifest?.internalOperation || isReplySelfRepairOperation(manifest);
+}
+
+function hasPendingReplySelfCheck(sessionId) {
+  return !!liveSessions.get(sessionId)?.pendingReplySelfCheckRunId;
+}
+
+function markPendingReplySelfCheck(sessionId, runId, startedAt = nowIso()) {
+  if (!sessionId || !runId) return false;
+  const live = ensureLiveSession(sessionId);
+  const changed = live.pendingReplySelfCheckRunId !== runId
+    || live.pendingReplySelfCheckStartedAt !== startedAt;
+  live.pendingReplySelfCheckRunId = runId;
+  live.pendingReplySelfCheckStartedAt = startedAt;
+  return changed;
+}
+
+function clearPendingReplySelfCheck(sessionId, { broadcast = false } = {}) {
+  const live = liveSessions.get(sessionId);
+  if (!live) return false;
+  const hadPendingState = !!live.pendingReplySelfCheckRunId || !!live.pendingReplySelfCheckStartedAt;
+  delete live.pendingReplySelfCheckRunId;
+  delete live.pendingReplySelfCheckStartedAt;
+  if (hadPendingState && broadcast) {
+    broadcastSessionInvalidation(sessionId);
+  }
+  return hadPendingState;
+}
+
 function stopObservedRun(runId) {
   const observed = observedRuns.get(runId);
   if (!observed) return;
   if (observed.timer) {
     clearTimeout(observed.timer);
+  }
+  if (observed.poller) {
+    clearInterval(observed.poller);
   }
   try {
     observed.watcher?.close();
@@ -750,7 +1194,13 @@ function observeDetachedRun(sessionId, runId) {
       console.error(`[runs] observer error for ${runId}: ${error.message}`);
       stopObservedRun(runId);
     });
-    observedRuns.set(runId, { sessionId, watcher, timer: null });
+    const poller = setInterval(() => {
+      scheduleObservedRunSync(runId, 0);
+    }, OBSERVED_RUN_POLL_INTERVAL_MS);
+    if (typeof poller.unref === 'function') {
+      poller.unref();
+    }
+    observedRuns.set(runId, { sessionId, watcher, timer: null, poller });
     scheduleObservedRunSync(runId, 0);
     return true;
   } catch (error) {
@@ -759,7 +1209,270 @@ function observeDetachedRun(sessionId, runId) {
   }
 }
 
-async function saveAttachments(images) {
+function parseRecordTimestamp(record) {
+  const parsed = Date.parse(record?.ts || '');
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+async function createRunRuntimeInvocation(manifest) {
+  return createToolInvocation(manifest.tool, '', {
+    model: manifest.options?.model,
+    effort: manifest.options?.effort,
+    thinking: manifest.options?.thinking,
+  });
+}
+
+function buildRunProjectionPreview(spoolRecords = []) {
+  return (spoolRecords || [])
+    .filter((record) => ['stdout', 'stderr', 'error'].includes(record.stream))
+    .map((record) => {
+      if (record?.json && typeof record.json === 'object') {
+        try {
+          return clipFailurePreview(JSON.stringify(record.json));
+        } catch {}
+      }
+      return typeof record?.line === 'string' ? clipFailurePreview(record.line) : '';
+    })
+    .filter(Boolean)
+    .slice(-3)
+    .join(' | ');
+}
+
+async function normalizeRunSpoolRecords(run, runtimeInvocation, spoolRecords = [], options = {}) {
+  const { adapter } = runtimeInvocation;
+  const normalizedEvents = [];
+  let lastRecordTimestamp = null;
+
+  for (const record of spoolRecords) {
+    if (record?.stream !== 'stdout') continue;
+    const line = await materializeRunSpoolLine(run.id, record);
+    if (!line) continue;
+    const stableTimestamp = parseRecordTimestamp(record);
+    if (Number.isInteger(stableTimestamp)) {
+      lastRecordTimestamp = stableTimestamp;
+    }
+    const parsedEvents = adapter.parseLine(line).map((event) => ({
+      ...event,
+      ...(Number.isInteger(stableTimestamp) ? { timestamp: stableTimestamp } : {}),
+    }));
+    normalizedEvents.push(...normalizeRunEvents(run, parsedEvents));
+  }
+
+  if (options.flush !== false) {
+    const flushedEvents = adapter.flush().map((event) => ({
+      ...event,
+      ...(Number.isInteger(lastRecordTimestamp) ? { timestamp: lastRecordTimestamp } : {}),
+    }));
+    normalizedEvents.push(...normalizeRunEvents(run, flushedEvents));
+  }
+
+  return {
+    normalizedEvents,
+    preview: buildRunProjectionPreview(spoolRecords),
+  };
+}
+
+async function collectNormalizedRunEvents(run, manifest) {
+  const runtimeInvocation = await createRunRuntimeInvocation(manifest);
+  const spoolRecords = await readRunSpoolRecords(run.id);
+  const parsed = await normalizeRunSpoolRecords(run, runtimeInvocation, spoolRecords);
+  return {
+    runtimeInvocation,
+    ...parsed,
+  };
+}
+
+async function collectNormalizedRunEventDelta(run, manifest) {
+  const runtimeInvocation = await createRunRuntimeInvocation(manifest);
+  const delta = await readRunSpoolDelta(run.id, {
+    startOffset: Number.isInteger(run?.normalizedByteOffset) ? run.normalizedByteOffset : 0,
+    skipLines: Number.isInteger(run?.normalizedLineCount) ? run.normalizedLineCount : 0,
+  });
+  const parsed = await normalizeRunSpoolRecords(run, runtimeInvocation, delta.records, { flush: false });
+  return {
+    runtimeInvocation,
+    ...parsed,
+    nextOffset: delta.nextOffset,
+    processedLineCount: delta.processedLineCount,
+    skippedLineCount: delta.skippedLineCount,
+  };
+}
+
+async function buildSessionTimelineEvents(sessionId, options = {}) {
+  const sessionMeta = options.sessionMeta || await findSessionMeta(sessionId);
+  const activeRunId = typeof sessionMeta?.activeRunId === 'string' ? sessionMeta.activeRunId.trim() : '';
+  const pendingReplySelfCheckRunId = typeof liveSessions.get(sessionId)?.pendingReplySelfCheckRunId === 'string'
+    ? liveSessions.get(sessionId).pendingReplySelfCheckRunId.trim()
+    : '';
+  const syncRunId = activeRunId || pendingReplySelfCheckRunId;
+  if (syncRunId) {
+    await syncDetachedRun(sessionId, syncRunId);
+  }
+  return loadHistory(sessionId, { includeBodies: options.includeBodies !== false });
+}
+
+async function syncDetachedRunUnlocked(sessionId, runId) {
+  let run = await getRun(runId);
+  if (!run) {
+    stopObservedRun(runId);
+    return null;
+  }
+  const manifest = await getRunManifest(runId);
+  if (!manifest) return run;
+
+  let historyChanged = false;
+  let sessionChanged = false;
+
+  const projection = await collectNormalizedRunEventDelta(run, manifest);
+  const normalizedEvents = projection.normalizedEvents;
+  if (normalizedEvents.length > 0) {
+    await appendEvents(sessionId, normalizedEvents);
+    historyChanged = true;
+  }
+
+  const currentNormalizedLineCount = Number.isInteger(run.normalizedLineCount) ? run.normalizedLineCount : 0;
+  const currentNormalizedEventCount = Number.isInteger(run.normalizedEventCount) ? run.normalizedEventCount : 0;
+  const archivedLineBase = projection.skippedLineCount > 0
+    ? projection.skippedLineCount
+    : currentNormalizedLineCount;
+  const nextNormalizedLineCount = archivedLineBase + projection.processedLineCount;
+  const nextNormalizedEventCount = currentNormalizedEventCount + normalizedEvents.length;
+  const latestUsage = [...normalizedEvents].reverse().find((event) => event.type === 'usage');
+  const contextInputTokens = Number.isInteger(latestUsage?.contextTokens)
+    ? latestUsage.contextTokens
+    : null;
+  const contextWindowTokens = Number.isInteger(latestUsage?.contextWindowTokens)
+    ? latestUsage.contextWindowTokens
+    : null;
+
+  run = await updateRun(runId, (current) => ({
+    ...current,
+    normalizedLineCount: nextNormalizedLineCount,
+    normalizedByteOffset: projection.nextOffset,
+    normalizedEventCount: nextNormalizedEventCount,
+    lastNormalizedAt: nowIso(),
+    ...(Number.isInteger(contextInputTokens) ? { contextInputTokens } : {}),
+    ...(Number.isInteger(contextWindowTokens) ? { contextWindowTokens } : {}),
+  })) || run;
+
+  if (run.claudeSessionId || run.codexThreadId) {
+    sessionChanged = await persistResumeIds(sessionId, run.claudeSessionId, run.codexThreadId) || sessionChanged;
+  }
+
+  const isStructuredRuntime = projection.runtimeInvocation.isClaudeFamily || projection.runtimeInvocation.isCodexFamily;
+  let result = await getRunResult(runId);
+  if (!result && !isTerminalRunState(run.state)) {
+    const reconciled = await synthesizeDetachedRunTermination(runId, run);
+    if (reconciled) {
+      run = reconciled;
+      result = await getRunResult(runId);
+    }
+  }
+  const inferredState = deriveRunStateFromResult(run, result);
+  const completedAt = typeof result?.completedAt === 'string' && result.completedAt
+    ? result.completedAt
+    : null;
+  const needsTerminalProjection = !run.finalizedAt && (
+    isTerminalRunState(run.state)
+    || (!!inferredState && !!completedAt)
+  );
+  const terminalProjection = needsTerminalProjection
+    ? await collectNormalizedRunEvents(run, manifest)
+    : null;
+  const terminalNormalizedEventCount = terminalProjection?.normalizedEvents?.length || nextNormalizedEventCount;
+  const terminalTailEvents = terminalProjection && terminalProjection.normalizedEvents.length > nextNormalizedEventCount
+    ? terminalProjection.normalizedEvents.slice(nextNormalizedEventCount)
+    : [];
+  const terminalLatestUsage = terminalProjection?.normalizedEvents?.length > 0
+    ? [...terminalProjection.normalizedEvents].reverse().find((event) => event.type === 'usage')
+    : null;
+  const terminalContextInputTokens = Number.isInteger(terminalLatestUsage?.contextTokens)
+    ? terminalLatestUsage.contextTokens
+    : contextInputTokens;
+  const terminalContextWindowTokens = Number.isInteger(terminalLatestUsage?.contextWindowTokens)
+    ? terminalLatestUsage.contextWindowTokens
+    : contextWindowTokens;
+
+  if (terminalTailEvents.length > 0) {
+    await appendEvents(sessionId, terminalTailEvents);
+    historyChanged = true;
+    run = await updateRun(runId, (current) => ({
+      ...current,
+      normalizedEventCount: terminalNormalizedEventCount,
+      lastNormalizedAt: nowIso(),
+      ...(Number.isInteger(terminalContextInputTokens) ? { contextInputTokens: terminalContextInputTokens } : {}),
+      ...(Number.isInteger(terminalContextWindowTokens) ? { contextWindowTokens: terminalContextWindowTokens } : {}),
+    })) || run;
+  }
+  const zeroStructuredOutputReason = (
+    isStructuredRuntime
+    && inferredState === 'completed'
+    && terminalNormalizedEventCount === 0
+  )
+    ? await deriveStructuredRuntimeFailureReason(runId, terminalProjection?.preview || projection.preview)
+    : null;
+
+  if (zeroStructuredOutputReason) {
+    run = await updateRun(runId, (current) => ({
+      ...current,
+      state: 'failed',
+      completedAt,
+      result,
+      failureReason: zeroStructuredOutputReason,
+    })) || run;
+  }
+
+  if (!isTerminalRunState(run.state)) {
+    if (inferredState && completedAt) {
+      run = await updateRun(runId, (current) => ({
+        ...current,
+        state: inferredState,
+        completedAt,
+        result,
+        failureReason: inferredState === 'failed'
+          ? deriveRunFailureReasonFromResult(current, result)
+          : null,
+      })) || run;
+    }
+  }
+
+  if (isTerminalRunState(run.state) && !run.finalizedAt) {
+    const finalized = await finalizeDetachedRun(sessionId, run, manifest, terminalProjection?.normalizedEvents || []);
+    historyChanged = historyChanged || finalized.historyChanged;
+    sessionChanged = sessionChanged || finalized.sessionChanged;
+    run = await getRun(runId) || run;
+  }
+
+  if (historyChanged || sessionChanged) {
+    broadcastSessionInvalidation(sessionId);
+  }
+  if (isTerminalRunState(run.state)) {
+    stopObservedRun(runId);
+  }
+  return run;
+}
+
+export async function resolveSavedAttachments(images) {
+  const resolved = await Promise.all((images || []).map(async (image) => {
+    const filename = typeof image?.filename === 'string' ? image.filename.trim() : '';
+    if (!filename || !/^[a-zA-Z0-9_-]+\.[a-z0-9]+$/.test(filename)) return null;
+    const savedPath = join(CHAT_IMAGES_DIR, filename);
+    if (!await pathExists(savedPath)) return null;
+    const originalName = sanitizeOriginalAttachmentName(image?.originalName || '');
+    const mimeType = resolveAttachmentMimeType(image?.mimeType, originalName || filename);
+    const sizeBytes = normalizeAttachmentSizeBytes((await statOrNull(savedPath))?.size || image?.sizeBytes);
+    return {
+      filename,
+      savedPath,
+      ...(originalName ? { originalName } : {}),
+      mimeType,
+      ...(sizeBytes ? { sizeBytes } : {}),
+    };
+  }));
+  return resolved.filter(Boolean);
+}
+
+export async function saveAttachments(images) {
   if (!images || images.length === 0) return [];
   await ensureDir(CHAT_IMAGES_DIR);
   return Promise.all(images.map(async (img) => {
@@ -777,9 +1490,59 @@ async function saveAttachments(images) {
       savedPath: filepath,
       ...(originalName ? { originalName } : {}),
       mimeType,
+      ...(fileBuffer.length > 0 ? { sizeBytes: fileBuffer.length } : {}),
       ...(typeof img?.data === 'string' ? { data: img.data } : {}),
     };
   }));
+}
+
+function buildMessageAttachmentRefs(images = []) {
+  return (images || []).map((img) => ({
+    ...(img.filename ? { filename: img.filename } : {}),
+    ...(img.savedPath ? { savedPath: img.savedPath } : {}),
+    ...(img.assetId ? { assetId: img.assetId } : {}),
+    ...(img.originalName ? { originalName: img.originalName } : {}),
+    mimeType: img.mimeType,
+    ...(normalizeAttachmentSizeBytes(img?.sizeBytes) ? { sizeBytes: normalizeAttachmentSizeBytes(img.sizeBytes) } : {}),
+    ...(trimString(img?.renderAs) === 'file' ? { renderAs: 'file' } : {}),
+  }));
+}
+
+export async function appendAssistantMessage(sessionId, text = '', images = [], options = {}) {
+  let session = await getSession(sessionId);
+  if (!session) throw new Error('Session not found');
+  if (session.archived) {
+    const error = new Error('Session is archived');
+    error.code = 'SESSION_ARCHIVED';
+    throw error;
+  }
+
+  const normalizedText = typeof text === 'string' ? text.trim() : '';
+  const savedImages = options.preSavedAttachments?.length > 0
+    ? sanitizeQueuedFollowUpAttachments(options.preSavedAttachments)
+    : await saveAttachments(images);
+  if (!normalizedText && savedImages.length === 0) {
+    const error = new Error('text or attachments are required');
+    error.code = 'MESSAGE_EMPTY';
+    throw error;
+  }
+
+  const event = await appendEvent(sessionId, messageEvent('assistant', normalizedText, buildMessageAttachmentRefs(savedImages), {
+    ...(typeof options.source === 'string' && options.source.trim() ? { source: options.source.trim() } : {}),
+    ...(typeof options.requestId === 'string' && options.requestId.trim() ? { requestId: options.requestId.trim() } : {}),
+    ...(typeof options.runId === 'string' && options.runId.trim() ? { runId: options.runId.trim() } : {}),
+    ...(typeof options.resultRunId === 'string' && options.resultRunId.trim() ? { resultRunId: options.resultRunId.trim() } : {}),
+  }));
+
+  const touchedSession = await touchSessionMeta(sessionId);
+  if (touchedSession) {
+    session = await enrichSessionMeta(touchedSession);
+  }
+  broadcastSessionInvalidation(sessionId);
+  return {
+    event: stripEventAttachmentSavedPaths(event),
+    session: await getSession(sessionId) || session,
+  };
 }
 
 async function touchSessionMeta(sessionId, extra = {}) {
@@ -790,30 +1553,79 @@ async function touchSessionMeta(sessionId, extra = {}) {
   })).meta;
 }
 
-function queueSessionCompletionTargets(session, run, manifest) {
-  if (!session?.id || !run?.id || manifest?.internalOperation) return false;
-  const targets = sanitizeEmailCompletionTargets(session.completionTargets || []);
-  if (targets.length === 0) return false;
-  dispatchSessionEmailCompletionTargets({
-    ...session,
-    completionTargets: targets,
-  }, run).catch((error) => {
-    console.error(`[agent-mail-completion-targets] ${session.id}/${run.id}: ${error.message}`);
-  });
-  return true;
-}
-
-async function resumePendingCompletionTargets() {
-  for (const runId of await listRunIds()) {
-    const run = await getRun(runId);
-    if (!run || !isTerminalRunState(run.state)) continue;
-    const session = await getSession(run.sessionId);
-    if (!session?.completionTargets?.length) continue;
-    const manifest = await getRunManifest(runId);
-    if (manifest?.internalOperation) continue;
-    queueSessionCompletionTargets(session, run, manifest);
-  }
-}
+const {
+  applyGeneratedSessionGrouping,
+  maybePublishRunResultAssets,
+  maybeRunReplySelfCheck,
+  maybeSendSessionCompletionPush,
+  prepareReplySelfCheck,
+  queueSessionCompletionTargets,
+  resumePendingCompletionTargets,
+  runSessionTurnCompletionEffects,
+  scheduleSessionWorkflowStateSuggestion,
+} = createSessionTurnCompletionHelpers({
+  REPLY_SELF_CHECK_ACCEPT_STATUS,
+  REPLY_SELF_CHECK_DEFAULT_REASON,
+  REPLY_SELF_CHECK_REVIEWING_STATUS,
+  REPLY_SELF_REPAIR_INTERNAL_OPERATION,
+  allowsSessionTurnCompletionEffects,
+  appendAssistantMessage,
+  appendEvent,
+  broadcastSessionInvalidation,
+  buildReplySelfCheckPrompt,
+  buildReplySelfRepairPrompt,
+  buildResultAssetReadyMessage,
+  clearPendingReplySelfCheck,
+  clearRenameState,
+  collectGeneratedResultFilesFromRun,
+  contextOperationEvent,
+  dispatchSessionEmailCompletionTargets,
+  findAssistantAttachmentMessageForRun,
+  findResultAssetMessageForRun,
+  getCompactionServices,
+  getRun,
+  getRunManifest,
+  getSession,
+  getSessionQueueCount,
+  getTaskCardFollowupServices,
+  getToolDefinitionAsync,
+  hasPendingReplySelfCheck,
+  isInternalSession,
+  isReplySelfRepairOperation,
+  isSessionAutoRenamePending,
+  isSessionRunning,
+  isTerminalRunState,
+  listRunIds,
+  loadHistory,
+  loadReplySelfCheckTurnContext,
+  markPendingReplySelfCheck,
+  maybeApplyAssistantTaskCard,
+  maybeAutoCompact,
+  normalizeAttachmentSizeBytes,
+  normalizePublishedResultAssetAttachments,
+  normalizeSessionDescription,
+  normalizeSessionGroup,
+  normalizeSessionWorkflowPriority,
+  normalizeSessionWorkflowState,
+  nowIso,
+  parseReplySelfCheckDecision,
+  publishLocalFileAssetFromPath,
+  renameSession,
+  runDetachedAssistantPrompt,
+  sanitizeEmailCompletionTargets,
+  scheduleQueuedFollowUpDispatch,
+  scheduleSessionTaskCardSuggestion,
+  sendCompletionPush,
+  sendMessage,
+  setRenameState,
+  statusEvent,
+  summarizeReplySelfCheckReason,
+  triggerSessionLabelSuggestion,
+  triggerSessionWorkflowStateSuggestion,
+  updateRun,
+  updateSessionGrouping,
+  updateSessionWorkflowClassification,
+});
 
 async function persistResumeIds(sessionId, claudeSessionId, codexThreadId) {
   return (await mutateSessionMeta(sessionId, (session) => {
@@ -861,47 +1673,59 @@ function getSessionPinSortRank(meta) {
   return meta?.pinned === true ? 1 : 0;
 }
 
-async function resolveVisibleTaskBoardState(sessionMetas = null) {
-  const sourceMetas = Array.isArray(sessionMetas)
-    ? sessionMetas
-    : await reconcileSessionsMetaList(await loadSessionsMeta());
-  const activeSessions = sourceMetas.filter((session) => shouldExposeSession(session) && !session.archived);
-  return getTaskBoardStateForSessions(activeSessions);
+function normalizeSessionReviewedAt(value) {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  if (!trimmed) return '';
+  const time = Date.parse(trimmed);
+  return Number.isFinite(time) ? new Date(time).toISOString() : '';
 }
 
-async function enrichSessionMeta(meta, options = {}) {
-  const includeBoardData = options?.includeBoardData !== false;
-  const taskBoardState = includeBoardData
-    ? (options?.taskBoardState || await resolveVisibleTaskBoardState())
-    : null;
+async function enrichSessionMeta(meta, _options = {}) {
   const live = liveSessions.get(meta.id);
   const snapshot = await getHistorySnapshot(meta.id);
   const queuedCount = getFollowUpQueueCount(meta);
   const runActivity = await resolveSessionRunActivity(meta);
-  const boardPlacement = includeBoardData ? await getBoardPlacement(meta.id) : null;
-  const task = includeBoardData ? getTaskForSession(taskBoardState, meta.id) : null;
-  const { followUpQueue, recentFollowUpRequestIds, activeRunId, activeRun, ...rest } = meta;
+  const { managerState, workState } = buildSessionControlState(meta);
+  const {
+    followUpQueue,
+    recentFollowUpRequestIds,
+    activeRunId,
+    activeRun,
+    appId,
+    appName,
+    templateAppId,
+    templateAppName,
+    managerState: _managerState,
+    workState: _workState,
+    ...rest
+  } = meta;
   const sourceId = resolveSessionSourceId(meta);
+  const sourceName = resolveSessionSourceName(meta, sourceId);
+  const templateId = resolveSessionTemplateId(meta);
+  const templateName = resolveSessionTemplateName(meta);
   return {
     ...rest,
-    appId: resolveEffectiveAppId(meta.appId),
+    entryMode: resolveSessionEntryMode(meta.entryMode),
     sourceId,
-    sourceName: resolveSessionSourceName(meta, sourceId),
+    sourceName,
+    ...(templateId ? { templateId } : {}),
+    ...(templateName ? { templateName } : {}),
     latestSeq: snapshot.latestSeq,
     lastEventAt: snapshot.lastEventAt,
+    lastAssistantMessageAt: snapshot.lastAssistantMessageAt,
     messageCount: snapshot.messageCount,
     activeMessageCount: snapshot.activeMessageCount,
     contextMode: snapshot.contextMode,
     activeFromSeq: snapshot.activeFromSeq,
     compactedThroughSeq: snapshot.compactedThroughSeq,
     contextTokenEstimate: snapshot.contextTokenEstimate,
+    managerState,
+    workState,
     activity: buildSessionActivity(meta, live, {
       runState: runActivity.state,
       run: runActivity.run,
       queuedCount,
     }),
-    ...(boardPlacement ? { board: boardPlacement } : {}),
-    ...(task ? { task } : {}),
   };
 }
 
@@ -994,31 +1818,6 @@ function broadcastSessionInvalidation(sessionId) {
     return false;
   });
   sendToClients(clients, { type: 'session_invalidated', sessionId });
-}
-
-function buildPreparedContinuationContext(prepared, previousTool, effectiveTool) {
-  if (!prepared) return '';
-
-  const summary = typeof prepared.summary === 'string' ? prepared.summary.trim() : '';
-  const continuationBody = typeof prepared.continuationBody === 'string'
-    ? prepared.continuationBody.trim()
-    : '';
-  const continuation = continuationBody
-    ? buildSessionContinuationContextFromBody(continuationBody, {
-        fromTool: previousTool,
-        toTool: effectiveTool,
-      })
-    : '';
-
-  if (!summary) {
-    return continuation;
-  }
-
-  let full = `[Conversation summary]\n\n${summary}`;
-  if (continuation) {
-    full = `${full}\n\n---\n\n${continuation}`;
-  }
-  return full;
 }
 
 function buildSavedTemplateContextContent(prepared) {
@@ -1183,371 +1982,124 @@ async function getOrPrepareForkContext(sessionId, snapshot, contextHead) {
   return null;
 }
 
-function clipCompactionSection(value, maxChars = 12000) {
-  const text = typeof value === 'string' ? value.trim() : '';
-  if (!text || text.length <= maxChars) return text;
-  const headChars = Math.max(1, Math.floor(maxChars * 0.6));
-  const tailChars = Math.max(1, maxChars - headChars);
-  return `${text.slice(0, headChars).trimEnd()}\n[... truncated by RemoteLab ...]\n${text.slice(-tailChars).trimStart()}`;
-}
-
-function extractTaggedBlock(content, tagName) {
-  const text = typeof content === 'string' ? content : '';
-  if (!text || !tagName) return '';
-  const match = text.match(new RegExp(`<${tagName}>([\\s\\S]*?)<\/${tagName}>`, 'i'));
-  return (match ? match[1] : '').trim();
-}
-
-function parseCompactionWorkerOutput(content) {
-  return {
-    summary: extractTaggedBlock(content, 'summary'),
-    handoff: extractTaggedBlock(content, 'handoff'),
-  };
-}
-
-function buildFallbackCompactionHandoff(summary, toolIndex) {
-  const parts = [
-    '# Auto Compress',
-    '',
-    '## Kept in live context',
-    '- RemoteLab carried forward a compressed continuation summary for the task.',
-  ];
-
-  const trimmedSummary = clipCompactionSection(summary, 3000);
-  if (trimmedSummary) {
-    parts.push('', trimmedSummary);
-  }
-
-  parts.push('', '## Left out of live context', '- Older messages above the marker are no longer loaded into the model\'s live context.');
-  if (toolIndex) {
-    parts.push('- Earlier tool activity remains in session history and is summarized as compact retrieval hints.');
-  }
-  parts.push('', '## Continue from here', '- Use the carried-forward summary plus the new messages below this marker.');
-  return parts.join('\n');
-}
-
-function buildContextCompactionPrompt({ session, existingSummary, conversationBody, toolIndex, automatic = false }) {
-  const appInstructions = clipCompactionSection(session?.systemPrompt || '', 6000);
-  const priorSummary = clipCompactionSection(existingSummary || '', 12000);
-  const conversationSlice = clipCompactionSection(conversationBody || '', 18000);
-  const toolActivity = clipCompactionSection(toolIndex || '', 10000);
-
-  return [
-    'Please compress this entire session into a continuation summary for the same AI worker.',
-    '',
-    'You are operating inside RemoteLab\'s hidden compaction worker for a parent session.',
-    `Compaction trigger: ${automatic ? 'automatic auto-compress' : 'manual compact request'}`,
-    '',
-    'Goal:',
-    '- Replace older live context with a fresh continuation package.',
-    '- Preserve only what the next worker turn truly needs.',
-    '- Treat older tool activity as retrievable hints, not as live prompt material.',
-    '',
-    'Rules:',
-    '- Use only the supplied session material; do not rely on prior thread state.',
-    '- Do not call tools unless absolutely necessary.',
-    '- Do not include full raw tool output.',
-    '- Mark uncertainty clearly.',
-    '- The user-visible handoff must explicitly say that older messages above the marker are no longer in live context.',
-    '',
-    'Return exactly two tagged blocks:',
-    '<summary>',
-    'Dense operational continuation state for the next worker turn.',
-    'Include the main objective, confirmed constraints, completed work, current code/system state, open questions, next steps, and critical references.',
-    '</summary>',
-    '',
-    '<handoff>',
-    '# Auto Compress',
-    '## Kept in live context',
-    '- ...',
-    '## Left out of live context',
-    '- ...',
-    '## Continue from here',
-    '- ...',
-    '</handoff>',
-    '',
-    'Parent session app instructions:',
-    appInstructions || '[none]',
-    '',
-    'Previously carried summary:',
-    priorSummary || '[none]',
-    '',
-    'New conversation slice since the last compaction:',
-    conversationSlice || '[no new conversation messages]',
-    '',
-    'Earlier tool activity index:',
-    toolActivity || '[no earlier tool activity recorded]',
-  ].join('\n');
-}
-
-function normalizeCompactionText(value) {
-  return String(value ?? '').replace(/\r\n/g, '\n').trim();
-}
-
-function clipCompactionEventText(value, maxChars = 4000) {
-  const text = normalizeCompactionText(value);
-  if (!text) return '';
-  if (text.length <= maxChars) return text;
-  const headChars = Math.max(1, Math.floor(maxChars * 0.6));
-  const tailChars = Math.max(1, maxChars - headChars);
-  return `${text.slice(0, headChars).trimEnd()}\n[... truncated by RemoteLab ...]\n${text.slice(-tailChars).trimStart()}`;
-}
-
-function formatCompactionAttachments(images) {
-  const refs = (images || [])
-    .map((img) => getAttachmentDisplayName(img))
-    .filter(Boolean);
-  if (refs.length === 0) return '';
-  return `[Attached files: ${refs.join(', ')}]`;
-}
-
-function formatCompactionMessage(evt) {
-  const label = evt.role === 'user' ? 'User' : 'Assistant';
-  const parts = [];
-  const imageLine = formatCompactionAttachments(evt.images);
-  if (imageLine) parts.push(imageLine);
-  const content = clipCompactionEventText(evt.content);
-  if (content) parts.push(content);
-  if (parts.length === 0) return '';
-  return `[${label}]\n${parts.join('\n')}`;
-}
-
-function formatCompactionTemplateContext(evt) {
-  const content = normalizeCompactionText(evt.content);
-  if (!content) return '';
-  const name = normalizeCompactionText(evt.templateName) || 'template';
-  const freshnessNotice = buildTemplateFreshnessNotice(evt);
-  return freshnessNotice
-    ? `[Applied template context: ${name}]\n${freshnessNotice}\n\n${content}`
-    : `[Applied template context: ${name}]\n${content}`;
-}
-
-function formatCompactionStatus(evt) {
-  const content = clipCompactionEventText(evt.content, 1000);
-  if (!content) return '';
-  if (!/^error:/i.test(content) && !/interrupted/i.test(content)) return '';
-  return `[System status]\n${content}`;
-}
-
-function prepareConversationOnlyContinuationBody(events) {
-  const segments = (events || [])
-    .map((evt) => {
-      if (!evt || !evt.type) return '';
-      if (evt.type === 'message') return formatCompactionMessage(evt);
-      if (evt.type === 'template_context') return formatCompactionTemplateContext(evt);
-      if (evt.type === 'status') return formatCompactionStatus(evt);
-      return '';
-    })
-    .filter(Boolean);
-
-  if (segments.length === 0) return '';
-  return clipCompactionSection(segments.join('\n\n'), 24000);
-}
-
-function buildToolActivityIndex(events) {
-  const toolCounts = new Map();
-  const recentCommands = [];
-  const touchedFiles = [];
-  const notableFailures = [];
-
-  const pushRecentUnique = (entries, key, value, maxEntries) => {
-    if (!key || !value) return;
-    const existingIndex = entries.findIndex((entry) => entry.key === key);
-    if (existingIndex !== -1) {
-      entries.splice(existingIndex, 1);
-    }
-    entries.push({ key, value });
-    if (entries.length > maxEntries) {
-      entries.shift();
-    }
-  };
-
-  for (const evt of events || []) {
-    if (!evt || !evt.type) continue;
-    if (evt.type === 'tool_use') {
-      const toolName = normalizeCompactionText(evt.toolName) || 'tool';
-      toolCounts.set(toolName, (toolCounts.get(toolName) || 0) + 1);
-      const toolInput = clipCompactionEventText(evt.toolInput, 240);
-      if (toolInput) {
-        pushRecentUnique(recentCommands, `${toolName}:${toolInput}`, `- ${toolName}: ${toolInput.replace(/\n/g, ' ↵ ')}`, 8);
-      }
-      continue;
-    }
-    if (evt.type === 'file_change') {
-      const filePath = normalizeCompactionText(evt.filePath);
-      if (!filePath) continue;
-      const changeType = normalizeCompactionText(evt.changeType) || 'updated';
-      pushRecentUnique(touchedFiles, `${changeType}:${filePath}`, `- ${filePath} (${changeType})`, 12);
-      continue;
-    }
-    if (evt.type === 'tool_result') {
-      const exitCode = evt.exitCode;
-      if (exitCode === undefined || exitCode === 0) continue;
-      const toolName = normalizeCompactionText(evt.toolName) || 'tool';
-      const output = clipCompactionEventText(evt.output, 320);
-      pushRecentUnique(notableFailures, `${toolName}:${exitCode}:${output}`, `- ${toolName} exit ${exitCode}: ${output.replace(/\n/g, ' ↵ ')}`, 6);
-    }
-  }
-
-  const toolSummary = [...toolCounts.entries()]
-    .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
-    .map(([toolName, count]) => `${toolName} ×${count}`)
-    .join(', ');
-
-  const lines = [];
-  if (toolSummary) lines.push(`Tools used: ${toolSummary}`);
-  if (recentCommands.length > 0) {
-    lines.push('Recent tool calls:');
-    lines.push(...recentCommands.map((entry) => entry.value));
-  }
-  if (touchedFiles.length > 0) {
-    lines.push('Touched files:');
-    lines.push(...touchedFiles.map((entry) => entry.value));
-  }
-  if (notableFailures.length > 0) {
-    lines.push('Notable tool failures:');
-    lines.push(...notableFailures.map((entry) => entry.value));
-  }
-
-  if (lines.length === 0) return '';
-  return clipCompactionSection(lines.join('\n'), 12000);
-}
-
-function createContextBarrierEvent(content, extra = {}) {
-  return {
-    type: 'context_barrier',
-    role: 'system',
-    id: `evt_${randomBytes(8).toString('hex')}`,
-    timestamp: Date.now(),
-    content,
-    ...extra,
-  };
-}
-
-async function buildCompactionSourcePayload(sessionId, session, { uptoSeq = 0 } = {}) {
-  const [contextHead, history] = await Promise.all([
-    getContextHead(sessionId),
-    loadHistory(sessionId, { includeBodies: true }),
-  ]);
-  const targetSeq = uptoSeq > 0 ? uptoSeq : (history.at(-1)?.seq || 0);
-  const boundedHistory = history.filter((event) => (event?.seq || 0) <= targetSeq);
-  const activeFromSeq = Number.isInteger(contextHead?.activeFromSeq) ? contextHead.activeFromSeq : 0;
-  const sliceEvents = boundedHistory.filter((event) => (event?.seq || 0) > activeFromSeq);
-  const existingSummary = typeof contextHead?.summary === 'string' ? contextHead.summary.trim() : '';
-  const conversationBody = prepareConversationOnlyContinuationBody(sliceEvents);
-  const toolIndex = buildToolActivityIndex(boundedHistory);
-
-  if (!existingSummary && !conversationBody && !toolIndex) {
-    return null;
-  }
-
-  return {
-    targetSeq,
-    existingSummary,
-    conversationBody,
-    toolIndex,
-  };
-}
-
-async function ensureContextCompactorSession(sourceSessionId, session, run) {
-  const existingId = typeof session?.compactionSessionId === 'string' ? session.compactionSessionId.trim() : '';
-  if (existingId) {
-    const existing = await getSession(existingId);
-    if (existing) {
-      if ((run?.tool || session.tool) && existing.tool !== (run?.tool || session.tool)) {
-        await mutateSessionMeta(existing.id, (draft) => {
-          draft.tool = run?.tool || session.tool;
-          draft.updatedAt = nowIso();
-          return true;
-        });
-      }
-      return existing;
-    }
-  }
-
-  const metas = await loadSessionsMeta();
-  const linked = metas.find((meta) => meta.compactsSessionId === sourceSessionId && isContextCompactorSession(meta));
-  if (linked) {
-    await mutateSessionMeta(sourceSessionId, (draft) => {
-      if (draft.compactionSessionId === linked.id) return false;
-      draft.compactionSessionId = linked.id;
-      draft.updatedAt = nowIso();
-      return true;
-    });
-    return enrichSessionMeta(linked);
-  }
-
-  const created = await createSession(session.folder, run?.tool || session.tool, `auto-compress - ${session.name || 'session'}`, {
-    appId: session.appId || '',
-    appName: session.appName || '',
-    systemPrompt: CONTEXT_COMPACTOR_SYSTEM_PROMPT,
-    internalRole: INTERNAL_SESSION_ROLE_CONTEXT_COMPACTOR,
-    compactsSessionId: sourceSessionId,
-    rootSessionId: session.rootSessionId || session.id,
-  });
-  if (!created) return null;
-
-  await mutateSessionMeta(sourceSessionId, (draft) => {
-    if (draft.compactionSessionId === created.id) return false;
-    draft.compactionSessionId = created.id;
-    draft.updatedAt = nowIso();
-    return true;
-  });
-
-  return created;
-}
-
-async function findLatestAssistantMessageForRun(sessionId, runId) {
-  const events = await loadHistory(sessionId, { includeBodies: true });
+async function findResultAssetMessageForRun(sessionId, runId) {
+  const events = await loadHistory(sessionId, { includeBodies: false });
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];
     if (event?.type !== 'message' || event.role !== 'assistant') continue;
-    if (runId && event.runId !== runId) continue;
+    if (event?.source !== 'result_file_assets') continue;
+    if (event?.resultRunId !== runId) continue;
     return event;
   }
   return null;
 }
 
-async function buildPrompt(sessionId, session, text, previousTool, effectiveTool, snapshot = null, options = {}) {
+async function findAssistantAttachmentMessageForRun(sessionId, runId) {
+  const events = await loadHistory(sessionId, { includeBodies: false });
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.type !== 'message' || event.role !== 'assistant') continue;
+    if (event?.runId !== runId) continue;
+    if (getMessageAttachments(event).length === 0) continue;
+    return event;
+  }
+  return null;
+}
+
+async function buildManagerTurnContextText(session, _text = '') {
+  return buildTurnContextHook(session);
+}
+
+function resolveResumeState(toolId, session, options = {}) {
+  if (options.freshThread === true) {
+    return {
+      hasResume: false,
+      claudeSessionId: null,
+      codexThreadId: null,
+    };
+  }
+
+  const tool = typeof toolId === 'string' ? toolId.trim() : '';
+  if (tool === 'claude') {
+    const claudeSessionId = session?.claudeSessionId || null;
+    return {
+      hasResume: !!claudeSessionId,
+      claudeSessionId,
+      codexThreadId: null,
+    };
+  }
+
+  if (tool === 'codex') {
+    const codexThreadId = session?.codexThreadId || null;
+    return {
+      hasResume: !!codexThreadId,
+      claudeSessionId: null,
+      codexThreadId,
+    };
+  }
+
+  return {
+    hasResume: false,
+    claudeSessionId: null,
+    codexThreadId: null,
+  };
+}
+
+function wrapPrivatePromptBlock(text) {
+  const normalized = typeof text === 'string' ? text.trim() : '';
+  if (!normalized) return '';
+  return ['<private>', normalized, '</private>'].join('\n');
+}
+
+export async function buildPrompt(sessionId, session, text, previousTool, effectiveTool, snapshot = null, options = {}) {
   const toolDefinition = await getToolDefinitionAsync(effectiveTool);
   const promptMode = toolDefinition?.promptMode === 'bare-user'
     ? 'bare-user'
     : 'default';
   const flattenPrompt = toolDefinition?.flattenPrompt === true;
-  const hasResume = !options.freshThread && (!!session.claudeSessionId || !!session.codexThreadId);
+  const { hasResume } = resolveResumeState(effectiveTool, session, options);
   let continuationContext = '';
-  let contextToolIndex = '';
 
   if (!hasResume && options.skipSessionContinuation !== true) {
     const contextHead = await getContextHead(sessionId);
-    contextToolIndex = typeof contextHead?.toolIndex === 'string' ? contextHead.toolIndex.trim() : '';
     const prepared = await getOrPrepareForkContext(
       sessionId,
       snapshot || await getHistorySnapshot(sessionId),
       contextHead,
     );
-    continuationContext = buildPreparedContinuationContext(prepared, previousTool, effectiveTool);
-  }
-
-  if (contextToolIndex) {
-    continuationContext = continuationContext
-      ? `${continuationContext}\n\n---\n\n[Earlier tool activity index]\n\n${contextToolIndex}`
-      : `[Earlier tool activity index]\n\n${contextToolIndex}`;
+    const workState = buildSessionWorkState(session, {
+      contextHead,
+      forkContext: prepared,
+    });
+    continuationContext = buildPreparedContinuationPromptFromWorkState(workState, previousTool, effectiveTool);
   }
 
   let actualText = text;
   if (promptMode === 'default') {
+    const managerTurnContext = await buildManagerTurnContextText(session, text);
+    const turnPrefix = wrapPrivatePromptBlock(managerTurnContext);
+    const turnSections = [];
+
     if (continuationContext) {
-      actualText = `${continuationContext}\n\n---\n\nCurrent user message:\n${text}`;
-    } else if (!hasResume) {
-      actualText = `User message:\n${text}`;
+      turnSections.push(continuationContext);
+      if (turnPrefix) turnSections.push(turnPrefix);
+      turnSections.push(`Current user message:\n${text}`);
+    } else {
+      if (turnPrefix) turnSections.push(turnPrefix);
+      turnSections.push(`${hasResume ? 'Current user message' : 'User message'}:\n${text}`);
     }
 
+    actualText = turnSections.join('\n\n---\n\n');
+
     if (!hasResume) {
-      const systemContext = await buildSystemContext();
+      const systemContext = await buildSystemContext({ sessionId });
       let preamble = systemContext;
-      if (session.systemPrompt) {
-        preamble += `\n\n---\n\nApp instructions (follow these for this session):\n${session.systemPrompt}`;
+      const sourceRuntimePrompt = buildSourceRuntimePrompt(session);
+      if (sourceRuntimePrompt) {
+        preamble += `\n\n---\n\nSource/runtime instructions (backend-owned for this session source):\n${sourceRuntimePrompt}`;
+      }
+      if (shouldIncludeSessionTemplateInstructions(session)) {
+        preamble += `\n\n---\n\nTemplate instructions (follow these for this session):\n${session.systemPrompt}`;
       }
       actualText = `${preamble}\n\n---\n\n${actualText}`;
     }
@@ -1572,267 +2124,6 @@ function normalizeRunEvents(run, events) {
     runId: run.id,
     ...(run.requestId ? { requestId: run.requestId } : {}),
   }));
-}
-
-async function applyGeneratedSessionGrouping(sessionId, summaryResult) {
-  const summary = summaryResult?.summary;
-  if (!summary) return getSession(sessionId);
-  const current = await getSession(sessionId);
-  if (!current) return null;
-
-  const nextGroup = summary.group === undefined
-    ? (current.group || '')
-    : normalizeSessionGroup(summary.group || '');
-  const nextDescription = summary.description === undefined
-    ? (current.description || '')
-    : normalizeSessionDescription(summary.description || '');
-
-  if ((nextGroup || '') === (current.group || '') && (nextDescription || '') === (current.description || '')) {
-    return current;
-  }
-
-  return updateSessionGrouping(sessionId, {
-    group: nextGroup,
-    description: nextDescription,
-  });
-}
-
-function scheduleSessionWorkflowStateSuggestion(session, run) {
-  if (!session?.id || !run || session.archived || isInternalSession(session)) {
-    return false;
-  }
-
-  const suggestionDone = triggerSessionWorkflowStateSuggestion({
-    id: session.id,
-    folder: session.folder,
-    name: session.name || '',
-    group: session.group || '',
-    description: session.description || '',
-    workflowState: session.workflowState || '',
-    workflowPriority: session.workflowPriority || '',
-    tool: run.tool || session.tool,
-    model: run.model || undefined,
-    thinking: false,
-    runState: run.state,
-    queuedCount: getSessionQueueCount(session),
-  });
-
-  suggestionDone.then(async (result) => {
-    const nextWorkflowState = normalizeSessionWorkflowState(result?.workflowState || '');
-    const nextWorkflowPriority = normalizeSessionWorkflowPriority(result?.workflowPriority || '');
-    if (!nextWorkflowState && !nextWorkflowPriority) return;
-    await updateSessionWorkflowClassification(session.id, {
-      workflowState: nextWorkflowState,
-      workflowPriority: nextWorkflowPriority,
-    });
-  }).catch((error) => {
-    console.error(`[workflow-state] Failed to update workflow state for ${session.id?.slice(0, 8)}: ${error.message}`);
-  });
-
-  return true;
-}
-
-function chooseBoardLayoutAnchorSession(sessions, preferredSessionId = '') {
-  const preferred = sessions.find((session) => session.id === preferredSessionId && session.tool);
-  if (preferred) return preferred;
-  return sessions.find((session) => session.tool) || null;
-}
-
-async function applySuggestedBoardLayout(sourceSessionId, activeSessions, suggestion) {
-  const sessionIds = activeSessions
-    .map((session) => session?.id)
-    .filter(Boolean);
-  const result = await replaceBoardLayout(suggestion, {
-    sessionIds,
-    sourceSessionId,
-  });
-  if (result.changed) {
-    broadcastSessionsInvalidation();
-  }
-  return result.layout;
-}
-
-async function applySuggestedTaskBoardState(sourceSessionId, activeSessions, suggestion) {
-  const result = await replaceTaskBoardState(suggestion, {
-    sessions: activeSessions,
-    sourceSessionId,
-  });
-  if (result.changed) {
-    broadcastSessionsInvalidation();
-  }
-  return result.state;
-}
-
-export async function getSessionBoardLayout() {
-  return summarizeBoardLayout(await loadBoardLayout());
-}
-
-export async function getTaskBoardState() {
-  return summarizeTaskBoardState(await resolveVisibleTaskBoardState());
-}
-
-export async function rebuildSessionBoardLayout({
-  sessionId = '',
-  tool = '',
-  model,
-  effort,
-  thinking = false,
-} = {}) {
-  const activeSessions = await listSessions({ includeVisitor: true, includeArchived: false });
-  if (activeSessions.length === 0) {
-    return {
-      ok: false,
-      skipped: 'no_sessions',
-      board: summarizeBoardLayout(await loadBoardLayout()),
-    };
-  }
-
-  const anchorSession = chooseBoardLayoutAnchorSession(activeSessions, sessionId);
-  if (!anchorSession) {
-    return {
-      ok: false,
-      skipped: 'no_tool',
-      board: summarizeBoardLayout(await loadBoardLayout()),
-    };
-  }
-
-  const [currentHistory, existingBoardLayout] = await Promise.all([
-    loadHistory(anchorSession.id, { includeBodies: true }),
-    loadBoardLayout(),
-  ]);
-
-  const suggestion = await triggerSessionBoardLayoutSuggestion({
-    id: anchorSession.id,
-    folder: anchorSession.folder,
-    name: anchorSession.name || '',
-    group: anchorSession.group || '',
-    description: anchorSession.description || '',
-    tool: tool || anchorSession.tool,
-    model: model || anchorSession.model || undefined,
-    effort: effort || anchorSession.effort || undefined,
-    thinking,
-    currentHistory,
-    activeSessions,
-    existingBoardLayout,
-  });
-
-  if (!suggestion?.ok || !suggestion.boardLayout) {
-    return {
-      ok: false,
-      error: suggestion?.error || 'Board layout suggestion failed',
-      board: summarizeBoardLayout(existingBoardLayout),
-    };
-  }
-
-  const board = await applySuggestedBoardLayout(anchorSession.id, activeSessions, suggestion.boardLayout);
-  return {
-    ok: true,
-    sourceSessionId: anchorSession.id,
-    board: summarizeBoardLayout(board),
-  };
-}
-
-export async function rebuildTaskBoardState({
-  sessionId = '',
-  tool = '',
-  model,
-  effort,
-  thinking = false,
-} = {}) {
-  const activeSessions = await listSessions({ includeVisitor: true, includeArchived: false });
-  if (activeSessions.length === 0) {
-    return {
-      ok: false,
-      skipped: 'no_sessions',
-      taskBoard: summarizeTaskBoardState(await resolveVisibleTaskBoardState()),
-    };
-  }
-
-  const anchorSession = chooseBoardLayoutAnchorSession(activeSessions, sessionId);
-  if (!anchorSession) {
-    return {
-      ok: false,
-      skipped: 'no_tool',
-      taskBoard: summarizeTaskBoardState(await resolveVisibleTaskBoardState()),
-    };
-  }
-
-  const [currentHistory, existingTaskBoard] = await Promise.all([
-    loadHistory(anchorSession.id, { includeBodies: true }),
-    resolveVisibleTaskBoardState(),
-  ]);
-
-  const suggestion = await triggerSessionTaskBoardSuggestion({
-    id: anchorSession.id,
-    folder: anchorSession.folder,
-    name: anchorSession.name || '',
-    group: anchorSession.group || '',
-    description: anchorSession.description || '',
-    tool: tool || anchorSession.tool,
-    model: model || anchorSession.model || undefined,
-    effort: effort || anchorSession.effort || undefined,
-    thinking,
-    currentHistory,
-    activeSessions,
-    existingTaskBoard,
-  });
-
-  if (!suggestion?.ok || !suggestion.taskBoard) {
-    return {
-      ok: false,
-      error: suggestion?.error || 'Task board suggestion failed',
-      taskBoard: summarizeTaskBoardState(existingTaskBoard),
-    };
-  }
-
-  const taskBoard = await applySuggestedTaskBoardState(anchorSession.id, activeSessions, suggestion.taskBoard);
-  return {
-    ok: true,
-    sourceSessionId: anchorSession.id,
-    taskBoard: summarizeTaskBoardState(taskBoard),
-  };
-}
-
-function scheduleSessionBoardLayoutSuggestion(session, run) {
-  if (!session?.id || !run || session.archived || isInternalSession(session)) {
-    return false;
-  }
-  if (!AUTO_BOARD_UPDATES_ENABLED) {
-    return false;
-  }
-
-  rebuildSessionBoardLayout({
-    sessionId: session.id,
-    tool: run.tool || session.tool,
-    model: run.model || session.model || undefined,
-    effort: run.effort || session.effort || undefined,
-    thinking: false,
-  }).catch((error) => {
-    console.error(`[board-layout] Failed to rebuild board layout from ${session.id?.slice(0, 8)}: ${error.message}`);
-  });
-
-  return true;
-}
-
-function scheduleSessionTaskBoardSuggestion(session, run) {
-  if (!session?.id || !run || session.archived || isInternalSession(session)) {
-    return false;
-  }
-  if (!AUTO_BOARD_UPDATES_ENABLED) {
-    return false;
-  }
-
-  rebuildTaskBoardState({
-    sessionId: session.id,
-    tool: run.tool || session.tool,
-    model: run.model || session.model || undefined,
-    effort: run.effort || session.effort || undefined,
-    thinking: false,
-  }).catch((error) => {
-    console.error(`[task-board] Failed to rebuild task board from ${session.id?.slice(0, 8)}: ${error.message}`);
-  });
-
-  return true;
 }
 
 function launchEarlySessionLabelSuggestion(sessionId, sessionMeta) {
@@ -1881,109 +2172,8 @@ function launchEarlySessionLabelSuggestion(sessionId, sessionMeta) {
   return promise;
 }
 
-async function queueContextCompaction(sessionId, session, run, { automatic = false } = {}) {
-  const live = ensureLiveSession(sessionId);
-  if (live.pendingCompact) return false;
 
-  const snapshot = await getHistorySnapshot(sessionId);
-  const compactionSource = await buildCompactionSourcePayload(sessionId, session, {
-    uptoSeq: snapshot.latestSeq,
-  });
-  if (!compactionSource) return false;
-
-  const compactorSession = await ensureContextCompactorSession(sessionId, session, run);
-  if (!compactorSession) return false;
-
-  live.pendingCompact = true;
-
-  const statusText = automatic
-    ? getAutoCompactStatusText(run)
-    : 'Auto Compress is condensing older context…';
-  const compactQueuedEvent = statusEvent(statusText);
-  await appendEvent(sessionId, compactQueuedEvent);
-  broadcastSessionInvalidation(sessionId);
-
-  try {
-    await sendMessage(compactorSession.id, buildContextCompactionPrompt({
-      session,
-      existingSummary: compactionSource.existingSummary,
-      conversationBody: compactionSource.conversationBody,
-      toolIndex: compactionSource.toolIndex,
-      automatic,
-    }), [], {
-      tool: run?.tool || session.tool,
-      model: run?.model || undefined,
-      effort: run?.effort || undefined,
-      thinking: false,
-      recordUserMessage: false,
-      queueIfBusy: false,
-      freshThread: true,
-      skipSessionContinuation: true,
-      internalOperation: 'context_compaction_worker',
-      compactionTargetSessionId: sessionId,
-      compactionSourceSeq: compactionSource.targetSeq,
-      compactionToolIndex: compactionSource.toolIndex,
-      compactionReason: automatic ? 'automatic' : 'manual',
-    });
-    return true;
-  } catch (error) {
-    live.pendingCompact = false;
-    const failure = statusEvent(`error: failed to compact context: ${error.message}`);
-    await appendEvent(sessionId, failure);
-    broadcastSessionInvalidation(sessionId);
-    return false;
-  }
-}
-
-async function maybeAutoCompact(sessionId, session, run, manifest) {
-  if (!session || !run || manifest?.internalOperation) return false;
-  if (getSessionQueueCount(session) > 0) return false;
-  const contextTokens = getRunLiveContextTokens(run);
-  const autoCompactTokens = getAutoCompactContextTokens(run);
-  if (!Number.isInteger(contextTokens) || !Number.isFinite(autoCompactTokens)) return false;
-  if (contextTokens <= autoCompactTokens) return false;
-  return queueContextCompaction(sessionId, session, run, { automatic: true });
-}
-
-async function applyCompactionWorkerResult(targetSessionId, run, manifest) {
-  const workerEvent = await findLatestAssistantMessageForRun(run.sessionId, run.id);
-  const parsed = parseCompactionWorkerOutput(workerEvent?.content || '');
-  const summary = parsed.summary;
-  if (!summary) {
-    await appendEvent(targetSessionId, statusEvent('error: failed to apply auto compress: compaction worker returned no <summary> block'));
-    return false;
-  }
-
-  const barrierEvent = await appendEvent(targetSessionId, createContextBarrierEvent(AUTO_COMPACT_MARKER_TEXT, {
-    automatic: manifest?.compactionReason === 'automatic',
-    compactionSessionId: run.sessionId,
-  }));
-  const handoffContent = parsed.handoff || buildFallbackCompactionHandoff(summary, manifest?.compactionToolIndex || '');
-  const handoffEvent = await appendEvent(targetSessionId, messageEvent('assistant', handoffContent, undefined, {
-    source: 'context_compaction_handoff',
-    compactionRunId: run.id,
-  }));
-  const compactEvent = await appendEvent(targetSessionId, statusEvent('Auto Compress finished — continue from the handoff below'));
-
-  await setContextHead(targetSessionId, {
-    mode: 'summary',
-    summary,
-    toolIndex: manifest?.compactionToolIndex || '',
-    activeFromSeq: compactEvent.seq,
-    compactedThroughSeq: Number.isInteger(manifest?.compactionSourceSeq) ? manifest.compactionSourceSeq : compactEvent.seq,
-    inputTokens: run.contextInputTokens || null,
-    updatedAt: nowIso(),
-    source: 'context_compaction',
-    barrierSeq: barrierEvent.seq,
-    handoffSeq: handoffEvent.seq,
-    compactionSessionId: run.sessionId,
-  });
-
-  await clearPersistedResumeIds(targetSessionId);
-  return true;
-}
-
-async function finalizeDetachedRun(sessionId, run, manifest) {
+async function finalizeDetachedRun(sessionId, run, manifest, fullNormalizedEvents = []) {
   let historyChanged = false;
   let sessionChanged = false;
   const live = liveSessions.get(sessionId);
@@ -2025,7 +2215,7 @@ async function finalizeDetachedRun(sessionId, run, manifest) {
 
     if (workerCompaction && compactionTargetSessionId) {
       if (run.state === 'completed') {
-        if (await applyCompactionWorkerResult(compactionTargetSessionId, run, manifest)) {
+        if (await applyCompactionWorkerResult(compactionTargetSessionId, run, manifest, getCompactionServices())) {
           historyChanged = true;
           sessionChanged = true;
         }
@@ -2098,234 +2288,44 @@ async function finalizeDetachedRun(sessionId, run, manifest) {
     broadcastSessionInvalidation(sessionId);
     return { historyChanged, sessionChanged };
   }
-
-  const latestSession = finalizedMeta.meta ? await enrichSessionMeta(finalizedMeta.meta) : await getSession(sessionId);
+  let latestSession = await getSession(sessionId);
   if (!latestSession) {
     return { historyChanged, sessionChanged };
   }
 
-  if (getSessionQueueCount(latestSession) > 0) {
-    scheduleQueuedFollowUpDispatch(sessionId);
+  const preparedReplySelfCheck = await prepareReplySelfCheck(sessionId, latestSession, finalizedRun, manifest);
+  historyChanged = await maybePublishRunResultAssets(sessionId, finalizedRun, manifest, fullNormalizedEvents) || historyChanged;
+
+  const replySelfCheck = await maybeRunReplySelfCheck(
+    sessionId,
+    latestSession,
+    finalizedRun,
+    manifest,
+    preparedReplySelfCheck,
+  );
+  if (replySelfCheck.continued) {
+    return { historyChanged, sessionChanged };
   }
 
-  queueSessionCompletionTargets(latestSession, finalizedRun, manifest);
-  if (!manifest?.internalOperation) {
-    scheduleSessionWorkflowStateSuggestion(latestSession, finalizedRun);
-    scheduleSessionTaskBoardSuggestion(latestSession, finalizedRun);
-    scheduleSessionBoardLayoutSuggestion(latestSession, finalizedRun);
-  }
-
-  const needsRename = isSessionAutoRenamePending(latestSession);
-  const needsGrouping = !latestSession.group || !latestSession.description;
-
-  if (needsRename || needsGrouping) {
-    if (needsRename) {
-      setRenameState(sessionId, 'pending');
-    }
-
-    const labelSuggestionDone = triggerSessionLabelSuggestion(
-      {
-        id: sessionId,
-        folder: latestSession.folder,
-        name: latestSession.name || '',
-        group: latestSession.group || '',
-        description: latestSession.description || '',
-        appName: latestSession.appName || '',
-        sourceName: latestSession.sourceName || '',
-        autoRenamePending: latestSession.autoRenamePending,
-        tool: finalizedRun.tool || latestSession.tool,
-        model: finalizedRun.model || undefined,
-        effort: finalizedRun.effort || undefined,
-        thinking: !!finalizedRun.thinking,
-      },
-      async (newName) => {
-        const currentSession = await getSession(sessionId);
-        if (!isSessionAutoRenamePending(currentSession)) return null;
-        return renameSession(sessionId, newName);
-      },
-    );
-
-    if (needsRename) {
-      labelSuggestionDone.then(async (labelResult) => {
-        const grouped = await applyGeneratedSessionGrouping(sessionId, labelResult);
-        const updated = grouped || await getSession(sessionId);
-        const stillPendingRename = !!updated && isSessionAutoRenamePending(updated);
-        if (stillPendingRename) {
-          setRenameState(
-            sessionId,
-            'failed',
-            labelResult?.rename?.error || labelResult?.error || 'No title generated',
-          );
-        } else {
-          clearRenameState(sessionId, { broadcast: true });
-        }
-        sendCompletionPush({ ...(updated || latestSession), id: sessionId }).catch(() => {});
-      });
-      return { historyChanged, sessionChanged };
-    }
-
-    labelSuggestionDone.then(async (labelResult) => {
-      await applyGeneratedSessionGrouping(sessionId, labelResult);
-    });
-  }
-
-  void maybeAutoCompact(sessionId, latestSession, finalizedRun, manifest);
-  sendCompletionPush({ ...latestSession, id: sessionId }).catch(() => {});
+  latestSession = await getSession(sessionId) || latestSession;
+  const completionEffects = await runSessionTurnCompletionEffects(sessionId, latestSession, finalizedRun, manifest);
+  sessionChanged = sessionChanged || completionEffects.sessionChanged;
   return { historyChanged, sessionChanged };
 }
 
 async function syncDetachedRun(sessionId, runId) {
-  let run = await getRun(runId);
-  if (!run) {
-    stopObservedRun(runId);
-    return null;
+  if (!runId) return null;
+  if (runSyncPromises.has(runId)) {
+    return runSyncPromises.get(runId);
   }
-  const manifest = await getRunManifest(runId);
-  if (!manifest) return run;
-
-  const consumedLineCount = Number.isInteger(run.normalizedLineCount) ? run.normalizedLineCount : 0;
-  const consumedByteOffset = Number.isInteger(run.normalizedByteOffset) ? run.normalizedByteOffset : 0;
-  const canResumeFromByteOffset = consumedByteOffset > 0;
-  const spoolDelta = canResumeFromByteOffset
-    ? await readRunSpoolDelta(runId, { startOffset: consumedByteOffset })
-    : await readRunSpoolDelta(runId, { skipLines: consumedLineCount });
-  const spoolRecords = spoolDelta.records || [];
-  const consumedNormalizedEventCount = Number.isInteger(run.normalizedEventCount)
-    ? run.normalizedEventCount
-    : 0;
-  let historyChanged = false;
-  let sessionChanged = false;
-  let nextNormalizedEventCount = consumedNormalizedEventCount;
-  let runtimeInvocation = null;
-
-  if (spoolRecords.length > 0) {
-    runtimeInvocation = await createToolInvocation(manifest.tool, '', {
-      model: manifest.options?.model,
-      effort: manifest.options?.effort,
-      thinking: manifest.options?.thinking,
+  const promise = (async () => syncDetachedRunUnlocked(sessionId, runId))()
+    .finally(() => {
+      if (runSyncPromises.get(runId) === promise) {
+        runSyncPromises.delete(runId);
+      }
     });
-    const { adapter } = runtimeInvocation;
-    const events = [];
-    for (const record of spoolRecords) {
-      if (record.stream !== 'stdout') continue;
-      const line = await materializeRunSpoolLine(runId, record);
-      if (!line) continue;
-      events.push(...adapter.parseLine(line));
-    }
-    events.push(...adapter.flush());
-    const normalizedEvents = normalizeRunEvents(run, events);
-    nextNormalizedEventCount += normalizedEvents.length;
-    if (normalizedEvents.length > 0) {
-      await appendEvents(sessionId, normalizedEvents);
-      historyChanged = true;
-    }
-    const latestUsage = [...normalizedEvents].reverse().find((event) => event.type === 'usage');
-    const contextInputTokens = Number.isInteger(latestUsage?.contextTokens)
-      ? latestUsage.contextTokens
-      : null;
-    const contextWindowTokens = Number.isInteger(latestUsage?.contextWindowTokens)
-      ? latestUsage.contextWindowTokens
-      : null;
-    if (Number.isInteger(contextInputTokens) || Number.isInteger(contextWindowTokens)) {
-      run = await updateRun(runId, (current) => ({
-        ...current,
-        ...(Number.isInteger(contextInputTokens) ? { contextInputTokens } : {}),
-        ...(Number.isInteger(contextWindowTokens) ? { contextWindowTokens } : {}),
-      })) || run;
-    }
-  }
-
-  const nextNormalizedLineCount = canResumeFromByteOffset
-    ? consumedLineCount + (spoolDelta.processedLineCount || 0)
-    : (spoolDelta.skippedLineCount || 0) + (spoolDelta.processedLineCount || 0);
-  const nextNormalizedByteOffset = Number.isInteger(spoolDelta.nextOffset)
-    ? spoolDelta.nextOffset
-    : consumedByteOffset;
-
-  if (
-    nextNormalizedLineCount !== consumedLineCount
-    || nextNormalizedByteOffset !== consumedByteOffset
-    || nextNormalizedEventCount !== consumedNormalizedEventCount
-  ) {
-    run = await updateRun(runId, (current) => ({
-      ...current,
-      normalizedLineCount: nextNormalizedLineCount,
-      normalizedByteOffset: nextNormalizedByteOffset,
-      normalizedEventCount: nextNormalizedEventCount,
-      lastNormalizedAt: nowIso(),
-    })) || run;
-  }
-
-  if (run.claudeSessionId || run.codexThreadId) {
-    sessionChanged = await persistResumeIds(sessionId, run.claudeSessionId, run.codexThreadId) || sessionChanged;
-  }
-
-  if (!runtimeInvocation) {
-    runtimeInvocation = await createToolInvocation(manifest.tool, '', {
-      model: manifest.options?.model,
-      effort: manifest.options?.effort,
-      thinking: manifest.options?.thinking,
-    });
-  }
-
-  const isStructuredRuntime = runtimeInvocation.isClaudeFamily || runtimeInvocation.isCodexFamily;
-  const result = await getRunResult(runId);
-  const inferredState = deriveRunStateFromResult(run, result);
-  const completedAt = typeof result?.completedAt === 'string' && result.completedAt
-    ? result.completedAt
-    : null;
-  const previewFromDelta = spoolRecords
-    .filter((record) => ['stdout', 'stderr', 'error'].includes(record.stream))
-    .map((record) => typeof record?.line === 'string' ? clipFailurePreview(record.line) : '')
-    .filter(Boolean)
-    .slice(-3)
-    .join(' | ');
-  const zeroStructuredOutputReason = (
-    isStructuredRuntime
-    && inferredState === 'completed'
-    && nextNormalizedEventCount === 0
-  )
-    ? await deriveStructuredRuntimeFailureReason(runId, previewFromDelta)
-    : null;
-
-  if (zeroStructuredOutputReason) {
-    run = await updateRun(runId, (current) => ({
-      ...current,
-      state: 'failed',
-      completedAt,
-      result,
-      failureReason: zeroStructuredOutputReason,
-    })) || run;
-  }
-
-  if (!isTerminalRunState(run.state)) {
-    if (inferredState && completedAt) {
-      run = await updateRun(runId, (current) => ({
-        ...current,
-        state: inferredState,
-        completedAt,
-        result,
-        failureReason: inferredState === 'failed'
-          ? deriveRunFailureReasonFromResult(current, result)
-          : null,
-      })) || run;
-    }
-  }
-
-  if (isTerminalRunState(run.state) && !run.finalizedAt) {
-    const finalized = await finalizeDetachedRun(sessionId, run, manifest);
-    historyChanged = historyChanged || finalized.historyChanged;
-    sessionChanged = sessionChanged || finalized.sessionChanged;
-    run = await getRun(runId) || run;
-  }
-
-  if (historyChanged || sessionChanged) {
-    broadcastSessionInvalidation(sessionId);
-  }
-  if (isTerminalRunState(run.state)) {
-    stopObservedRun(runId);
-  }
-  return run;
+  runSyncPromises.set(runId, promise);
+  return promise;
 }
 
 export async function startDetachedRunObservers() {
@@ -2347,44 +2347,77 @@ export async function startDetachedRunObservers() {
 export async function listSessions({
   includeVisitor = false,
   includeArchived = true,
-  appId = '',
+  templateId = '',
   sourceId = '',
   includeQueuedMessages = false,
-  includeBoardData = true,
 } = {}) {
-  const metas = await reconcileSessionsMetaList(await loadSessionsMeta());
-  const taskBoardState = includeBoardData ? await resolveVisibleTaskBoardState(metas) : null;
-  const normalizedAppId = normalizeAppId(appId);
+  const metas = await loadSessionsMeta();
+  const normalizedTemplateId = normalizeAppId(templateId);
   const normalizedSourceId = normalizeAppId(sourceId);
   const filtered = metas
     .filter((meta) => includeVisitor || !meta.visitorId)
     .filter((meta) => shouldExposeSession(meta))
     .filter((meta) => includeArchived || !meta.archived)
-    .filter((meta) => !normalizedAppId || resolveEffectiveAppId(meta.appId) === normalizedAppId)
+    .filter((meta) => !normalizedTemplateId || resolveSessionTemplateId(meta) === normalizedTemplateId)
     .filter((meta) => !normalizedSourceId || resolveSessionSourceId(meta) === normalizedSourceId)
-    .sort((a, b) => (
-      getSessionPinSortRank(b) - getSessionPinSortRank(a)
-      || getSessionSortTime(b) - getSessionSortTime(a)
-    ));
+    .sort((a, b) => {
+      const sidebarOrderA = normalizeSessionSidebarOrder(a?.sidebarOrder);
+      const sidebarOrderB = normalizeSessionSidebarOrder(b?.sidebarOrder);
+      if (sidebarOrderA && sidebarOrderB && sidebarOrderA !== sidebarOrderB) {
+        return sidebarOrderA - sidebarOrderB;
+      }
+      return getSessionPinSortRank(b) - getSessionPinSortRank(a)
+        || getSessionSortTime(b) - getSessionSortTime(a);
+    });
   return Promise.all(filtered.map((meta) => enrichSessionMetaForClient(meta, {
     includeQueuedMessages,
-    includeBoardData,
-    taskBoardState,
   })));
 }
 
 export async function getSession(id, options = {}) {
-  const metas = await reconcileSessionsMetaList(await loadSessionsMeta());
-  const includeBoardData = options?.includeBoardData !== false;
-  const taskBoardState = includeBoardData ? await resolveVisibleTaskBoardState(metas) : null;
-  const meta = await reconcileSessionMeta(metas.find((entry) => entry.id === id) || await findSessionMeta(id));
+  const metas = await loadSessionsMeta();
+  const meta = metas.find((entry) => entry.id === id) || await findSessionMeta(id);
   if (!meta) return null;
-  return enrichSessionMetaForClient(meta, { ...options, includeBoardData, taskBoardState });
+  return enrichSessionMetaForClient(meta, options);
 }
 
 export async function getSessionEventsAfter(sessionId, afterSeq = 0, options = {}) {
-  await reconcileSessionMeta(await findSessionMeta(sessionId));
-  return readEventsAfter(sessionId, afterSeq, options);
+  const events = await buildSessionTimelineEvents(sessionId, {
+    includeBodies: options?.includeBodies !== false,
+  });
+  const filtered = (Array.isArray(events) ? events : []).filter((event) => Number.isInteger(event?.seq) && event.seq > afterSeq);
+  if (options?.includeAttachmentPaths === true) return filtered;
+  return filtered.map((event) => stripEventAttachmentSavedPaths(event));
+}
+
+export async function getSessionTimelineEvents(sessionId, options = {}) {
+  return buildSessionTimelineEvents(sessionId, options);
+}
+
+export async function getSessionSourceContext(sessionId, options = {}) {
+  const session = await getSession(sessionId);
+  if (!session) return null;
+  const requestedRequestId = typeof options.requestId === 'string' ? options.requestId.trim() : '';
+  const events = await loadHistory(sessionId, { includeBodies: false });
+  let matchedRequestId = requestedRequestId;
+  let messageContext = null;
+
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.type !== 'message' || event.role !== 'user') continue;
+    if (requestedRequestId && (event.requestId || '') !== requestedRequestId) continue;
+    const candidate = normalizeSourceContext(event.sourceContext);
+    if (!candidate) continue;
+    messageContext = candidate;
+    matchedRequestId = event.requestId || matchedRequestId;
+    break;
+  }
+
+  return {
+    session: normalizeSourceContext(session.sourceContext),
+    message: messageContext,
+    requestId: matchedRequestId,
+  };
 }
 
 export async function getRunState(runId) {
@@ -2395,20 +2428,34 @@ export async function getRunState(runId) {
 
 export async function createSession(folder, tool, name, extra = {}) {
   const externalTriggerId = typeof extra.externalTriggerId === 'string' ? extra.externalTriggerId.trim() : '';
-  const requestedAppId = normalizeAppId(extra.appId);
-  const requestedAppName = normalizeSessionAppName(extra.appName);
-  const requestedSourceId = normalizeAppId(extra.sourceId);
-  const requestedSourceName = normalizeSessionSourceName(extra.sourceName);
+  const requestedTemplateId = normalizeAppId(extra.templateId);
+  const requestedTemplateName = normalizeSessionTemplateName(extra.templateName);
+  const requestedSourceId = resolveRequestedSessionSourceId(extra);
+  const requestedSourceName = resolveRequestedSessionSourceName(extra, requestedSourceId);
+  const hasRequestedSourceHint = hasRequestedSessionSourceHint(extra);
   const requestedVisitorName = normalizeSessionVisitorName(extra.visitorName);
   const requestedUserId = typeof extra.userId === 'string' ? extra.userId.trim() : '';
   const requestedUserName = normalizeSessionUserName(extra.userName);
   const requestedGroup = normalizeSessionGroup(extra.group || '');
   const requestedDescription = normalizeSessionDescription(extra.description || '');
+  const hasRequestedSystemPrompt = Object.prototype.hasOwnProperty.call(extra, 'systemPrompt');
+  const requestedSystemPrompt = typeof extra.systemPrompt === 'string' ? extra.systemPrompt : '';
+  const hasRequestedModel = Object.prototype.hasOwnProperty.call(extra, 'model');
+  const requestedModel = typeof extra.model === 'string' ? extra.model.trim() : '';
+  const hasRequestedEffort = Object.prototype.hasOwnProperty.call(extra, 'effort');
+  const requestedEffort = typeof extra.effort === 'string' ? extra.effort.trim() : '';
+  const hasRequestedThinking = Object.prototype.hasOwnProperty.call(extra, 'thinking');
+  const requestedThinking = extra.thinking === true;
+  const hasRequestedSourceContext = Object.prototype.hasOwnProperty.call(extra, 'sourceContext');
+  const requestedSourceContext = normalizeSourceContext(extra.sourceContext);
+  const hasRequestedActiveAgreements = Object.prototype.hasOwnProperty.call(extra, 'activeAgreements');
+  const requestedActiveAgreements = hasRequestedActiveAgreements
+    ? normalizeSessionAgreements(extra.activeAgreements || [])
+    : [];
   const requestedInitialNaming = resolveInitialSessionName(name, {
     group: requestedGroup,
-    appName: requestedAppName,
-    sourceId: requestedSourceId,
-    sourceName: requestedSourceName,
+    sourceId: hasRequestedSourceHint ? requestedSourceId : '',
+    sourceName: hasRequestedSourceHint ? requestedSourceName : '',
     externalTriggerId,
   });
   const created = await withSessionsMetaMutation(async (metas, saveSessionsMeta) => {
@@ -2431,9 +2478,12 @@ export async function createSession(folder, tool, name, extra = {}) {
 
         const refreshedInitialNaming = resolveInitialSessionName(name, {
           group: requestedGroup || updated.group || '',
-          appName: requestedAppName || updated.appName || '',
-          sourceId: requestedSourceId || updated.sourceId || '',
-          sourceName: requestedSourceName || updated.sourceName || '',
+          sourceId: hasRequestedSourceHint
+            ? requestedSourceId
+            : ((updated.sourceId || '') === DEFAULT_APP_ID ? '' : (updated.sourceId || '')),
+          sourceName: hasRequestedSourceHint
+            ? requestedSourceName
+            : ((updated.sourceId || '') === DEFAULT_APP_ID ? '' : (updated.sourceName || '')),
           externalTriggerId: externalTriggerId || updated.externalTriggerId || '',
         });
         if (isSessionAutoRenamePending(updated) && !refreshedInitialNaming.autoRenamePending) {
@@ -2456,18 +2506,23 @@ export async function createSession(folder, tool, name, extra = {}) {
           changed = true;
         }
 
-        if (requestedAppName && updated.appName !== requestedAppName) {
-          updated.appName = requestedAppName;
-          changed = true;
-        }
-
-        if (requestedSourceId && updated.sourceId !== requestedSourceId) {
+        if (hasRequestedSourceHint && updated.sourceId !== requestedSourceId) {
           updated.sourceId = requestedSourceId;
           changed = true;
         }
 
-        if (requestedSourceName && updated.sourceName !== requestedSourceName) {
+        if (hasRequestedSourceHint && updated.sourceName !== requestedSourceName) {
           updated.sourceName = requestedSourceName;
+          changed = true;
+        }
+
+        if (requestedTemplateId && updated.templateId !== requestedTemplateId) {
+          updated.templateId = requestedTemplateId;
+          changed = true;
+        }
+
+        if (requestedTemplateName && updated.templateName !== requestedTemplateName) {
+          updated.templateName = requestedTemplateName;
           changed = true;
         }
 
@@ -2486,9 +2541,27 @@ export async function createSession(folder, tool, name, extra = {}) {
           changed = true;
         }
 
-        const systemPrompt = typeof extra.systemPrompt === 'string' ? extra.systemPrompt : '';
-        if (systemPrompt && updated.systemPrompt !== systemPrompt) {
-          updated.systemPrompt = systemPrompt;
+        if (hasRequestedSystemPrompt && (updated.systemPrompt || '') !== requestedSystemPrompt) {
+          if (requestedSystemPrompt) updated.systemPrompt = requestedSystemPrompt;
+          else delete updated.systemPrompt;
+          changed = true;
+        }
+
+        if (hasRequestedModel && (updated.model || '') !== requestedModel) {
+          if (requestedModel) updated.model = requestedModel;
+          else delete updated.model;
+          changed = true;
+        }
+
+        if (hasRequestedEffort && (updated.effort || '') !== requestedEffort) {
+          if (requestedEffort) updated.effort = requestedEffort;
+          else delete updated.effort;
+          changed = true;
+        }
+
+        if (hasRequestedThinking && updated.thinking !== requestedThinking) {
+          if (requestedThinking) updated.thinking = true;
+          else delete updated.thinking;
           changed = true;
         }
 
@@ -2498,10 +2571,21 @@ export async function createSession(folder, tool, name, extra = {}) {
           changed = true;
         }
 
-        const nextAppId = requestedAppId || resolveEffectiveAppId(updated.appId);
-        if (updated.appId !== nextAppId) {
-          updated.appId = nextAppId;
-          changed = true;
+        if (hasRequestedActiveAgreements) {
+          if (JSON.stringify(normalizeSessionAgreements(updated.activeAgreements || [])) !== JSON.stringify(requestedActiveAgreements)) {
+            if (requestedActiveAgreements.length > 0) updated.activeAgreements = requestedActiveAgreements;
+            else delete updated.activeAgreements;
+            changed = true;
+          }
+        }
+
+        if (hasRequestedSourceContext) {
+          const currentSourceContext = normalizeSourceContext(updated.sourceContext);
+          if (JSON.stringify(currentSourceContext) !== JSON.stringify(requestedSourceContext)) {
+            if (requestedSourceContext) updated.sourceContext = requestedSourceContext;
+            else delete updated.sourceContext;
+            changed = true;
+          }
         }
 
         if (changed) {
@@ -2526,7 +2610,7 @@ export async function createSession(folder, tool, name, extra = {}) {
       id,
       folder,
       tool,
-      appId: resolveEffectiveAppId(extra.appId),
+      sourceId: requestedSourceId,
       name: initialNaming.name,
       autoRenamePending: initialNaming.autoRenamePending,
       created: now,
@@ -2537,22 +2621,29 @@ export async function createSession(folder, tool, name, extra = {}) {
     if (requestedDescription) session.description = requestedDescription;
     if (workflowState) session.workflowState = workflowState;
     if (workflowPriority) session.workflowPriority = workflowPriority;
-    if (requestedAppName) session.appName = requestedAppName;
-    if (requestedSourceId) session.sourceId = requestedSourceId;
     if (requestedSourceName) session.sourceName = requestedSourceName;
+    if (requestedTemplateId) session.templateId = requestedTemplateId;
+    if (requestedTemplateName) session.templateName = requestedTemplateName;
     if (extra.visitorId) session.visitorId = extra.visitorId;
     if (requestedVisitorName) session.visitorName = requestedVisitorName;
     if (requestedUserId) session.userId = requestedUserId;
     if (requestedUserName) session.userName = requestedUserName;
-    if (extra.systemPrompt) session.systemPrompt = extra.systemPrompt;
+    if (requestedSystemPrompt) session.systemPrompt = requestedSystemPrompt;
+    if (requestedModel) session.model = requestedModel;
+    if (requestedEffort) session.effort = requestedEffort;
+    if (requestedThinking) session.thinking = true;
     if (extra.internalRole) session.internalRole = extra.internalRole;
     if (extra.compactsSessionId) session.compactsSessionId = extra.compactsSessionId;
     if (externalTriggerId) session.externalTriggerId = externalTriggerId;
+    if (requestedSourceContext) session.sourceContext = requestedSourceContext;
     if (extra.forkedFromSessionId) session.forkedFromSessionId = extra.forkedFromSessionId;
     if (Number.isInteger(extra.forkedFromSeq)) session.forkedFromSeq = extra.forkedFromSeq;
     if (extra.rootSessionId) session.rootSessionId = extra.rootSessionId;
     if (extra.forkedAt) session.forkedAt = extra.forkedAt;
     if (completionTargets.length > 0) session.completionTargets = completionTargets;
+    if (hasRequestedActiveAgreements && requestedActiveAgreements.length > 0) {
+      session.activeAgreements = requestedActiveAgreements;
+    }
 
     metas.push(session);
     await saveSessionsMeta(metas);
@@ -2669,10 +2760,122 @@ export async function updateSessionGrouping(id, patch = {}) {
         changed = true;
       }
     }
+    if (Object.prototype.hasOwnProperty.call(patch, 'sidebarOrder')) {
+      const nextSidebarOrder = normalizeSessionSidebarOrder(patch.sidebarOrder);
+      if (nextSidebarOrder) {
+        if (session.sidebarOrder !== nextSidebarOrder) {
+          session.sidebarOrder = nextSidebarOrder;
+          changed = true;
+        }
+      } else if (session.sidebarOrder) {
+        delete session.sidebarOrder;
+        changed = true;
+      }
+    }
     if (changed) {
       session.updatedAt = nowIso();
     }
     return changed;
+  });
+
+  if (!result.meta) return null;
+  if (result.changed) {
+    broadcastSessionInvalidation(id);
+  }
+  return enrichSessionMeta(result.meta);
+}
+
+async function updateSessionTaskCard(id, taskCard) {
+  const nextTaskCard = normalizeSessionTaskCard(taskCard);
+  const result = await mutateSessionMeta(id, (session) => {
+    const currentTaskCard = normalizeSessionTaskCard(session.taskCard);
+    if (JSON.stringify(currentTaskCard) === JSON.stringify(nextTaskCard)) {
+      return false;
+    }
+
+    if (nextTaskCard) {
+      session.taskCard = nextTaskCard;
+    } else if (session.taskCard) {
+      delete session.taskCard;
+    }
+
+    session.updatedAt = nowIso();
+    return true;
+  });
+
+  if (!result.meta) return null;
+  if (result.changed) {
+    broadcastSessionInvalidation(id);
+  }
+  const enriched = await enrichSessionMeta(result.meta);
+  return await maybeRetireWelcomeOnboarding(id, enriched) || enriched;
+}
+
+async function maybeRetireWelcomeOnboarding(sessionId, session = null) {
+  const currentSession = session || await getSession(sessionId);
+  if (!shouldRetireWelcomeOnboarding(currentSession)) {
+    return null;
+  }
+
+  const retiredAt = nowIso();
+  const result = await mutateSessionMeta(sessionId, (draft) => {
+    if (!isWelcomeOnboardingActive(draft)) {
+      return false;
+    }
+
+    let changed = false;
+    if (draft.systemPrompt) {
+      delete draft.systemPrompt;
+      changed = true;
+    }
+    if (!draft.welcomeOnboardingRetiredAt) {
+      draft.welcomeOnboardingRetiredAt = retiredAt;
+      changed = true;
+    }
+    if (draft.entryMode) {
+      delete draft.entryMode;
+      changed = true;
+    }
+    if (changed) {
+      draft.updatedAt = retiredAt;
+    }
+    return changed;
+  });
+  const clearedResume = await clearPersistedResumeIds(sessionId);
+
+  if (!result.meta) {
+    if (clearedResume) {
+      broadcastSessionInvalidation(sessionId);
+    }
+    return await getSession(sessionId);
+  }
+  if (result.changed || clearedResume) {
+    broadcastSessionInvalidation(sessionId);
+  }
+  return getSession(sessionId);
+}
+
+export async function updateSessionAgreements(id, patch = {}) {
+  const hasActiveAgreements = Object.prototype.hasOwnProperty.call(patch || {}, 'activeAgreements');
+  if (!hasActiveAgreements) {
+    return getSession(id);
+  }
+
+  const nextActiveAgreements = normalizeSessionAgreements(patch.activeAgreements);
+  const result = await mutateSessionMeta(id, (session) => {
+    const currentActiveAgreements = normalizeSessionAgreements(session.activeAgreements || []);
+    if (JSON.stringify(currentActiveAgreements) === JSON.stringify(nextActiveAgreements)) {
+      return false;
+    }
+
+    if (nextActiveAgreements.length > 0) {
+      session.activeAgreements = nextActiveAgreements;
+    } else if (session.activeAgreements) {
+      delete session.activeAgreements;
+    }
+
+    session.updatedAt = nowIso();
+    return true;
   });
 
   if (!result.meta) return null;
@@ -2688,6 +2891,62 @@ export async function updateSessionWorkflowState(id, workflowState) {
 
 export async function updateSessionWorkflowPriority(id, workflowPriority) {
   return updateSessionWorkflowClassification(id, { workflowPriority });
+}
+
+export async function updateSessionLastReviewedAt(id, lastReviewedAt) {
+  const nextLastReviewedAt = normalizeSessionReviewedAt(lastReviewedAt || '');
+  const result = await mutateSessionMeta(id, (session) => {
+    const currentLastReviewedAt = normalizeSessionReviewedAt(session.lastReviewedAt || '');
+    if (nextLastReviewedAt) {
+      if (currentLastReviewedAt !== nextLastReviewedAt) {
+        session.lastReviewedAt = nextLastReviewedAt;
+        return true;
+      }
+      return false;
+    }
+
+    if (currentLastReviewedAt) {
+      delete session.lastReviewedAt;
+      return true;
+    }
+
+    return false;
+  });
+
+  if (!result.meta) return null;
+  if (result.changed) {
+    broadcastSessionInvalidation(id);
+  }
+  return enrichSessionMeta(result.meta);
+}
+
+export async function updateSessionEntryMode(id, entryMode) {
+  const requestedEntryMode = normalizeSessionEntryMode(entryMode, { allowDefault: true });
+  const result = await mutateSessionMeta(id, (session) => {
+    const currentEntryMode = normalizeSessionEntryMode(session.entryMode);
+    if (requestedEntryMode === 'read') {
+      if (currentEntryMode !== 'read') {
+        session.entryMode = 'read';
+        session.updatedAt = nowIso();
+        return true;
+      }
+      return false;
+    }
+
+    if (currentEntryMode) {
+      delete session.entryMode;
+      session.updatedAt = nowIso();
+      return true;
+    }
+
+    return false;
+  });
+
+  if (!result.meta) return null;
+  if (result.changed) {
+    broadcastSessionInvalidation(id);
+  }
+  return enrichSessionMeta(result.meta);
 }
 
 export async function updateSessionWorkflowClassification(id, payload = {}) {
@@ -2756,26 +3015,53 @@ async function updateSessionTool(id, tool) {
   return enrichSessionMeta(result.meta);
 }
 
-async function applySessionAppMetadata(id, app, extra = {}) {
+async function applySessionTemplateMetadata(id, template, extra = {}) {
   const result = await mutateSessionMeta(id, (session) => {
     let changed = false;
-    const nextAppId = resolveEffectiveAppId(app?.id);
-    const nextAppName = typeof app?.name === 'string' ? app.name.trim() : '';
-    const nextSystemPrompt = typeof app?.systemPrompt === 'string' ? app.systemPrompt : '';
-    const nextTool = typeof app?.tool === 'string' ? app.tool.trim() : '';
+    const nextTemplateId = normalizeAppId(template?.id);
+    const nextTemplateName = typeof template?.name === 'string' ? template.name.trim() : '';
+    const nextSourceId = nextTemplateId;
+    const nextSourceName = nextTemplateName;
+    const nextSystemPrompt = typeof template?.systemPrompt === 'string' ? template.systemPrompt : '';
+    const nextTool = typeof template?.tool === 'string' ? template.tool.trim() : '';
 
-    if (session.appId !== nextAppId) {
-      session.appId = nextAppId;
+    if (nextSourceId) {
+      if (session.sourceId !== nextSourceId) {
+        session.sourceId = nextSourceId;
+        changed = true;
+      }
+    } else if (session.sourceId) {
+      delete session.sourceId;
       changed = true;
     }
 
-    if (nextAppName) {
-      if (session.appName !== nextAppName) {
-        session.appName = nextAppName;
+    if (nextSourceName) {
+      if (session.sourceName !== nextSourceName) {
+        session.sourceName = nextSourceName;
         changed = true;
       }
-    } else if (session.appName) {
-      delete session.appName;
+    } else if (session.sourceName) {
+      delete session.sourceName;
+      changed = true;
+    }
+
+    if (nextTemplateId) {
+      if (session.templateId !== nextTemplateId) {
+        session.templateId = nextTemplateId;
+        changed = true;
+      }
+    } else if (session.templateId) {
+      delete session.templateId;
+      changed = true;
+    }
+
+    if (nextTemplateName) {
+      if (session.templateName !== nextTemplateName) {
+        session.templateName = nextTemplateName;
+        changed = true;
+      }
+    } else if (session.templateName) {
+      delete session.templateName;
       changed = true;
     }
 
@@ -2792,32 +3078,6 @@ async function applySessionAppMetadata(id, app, extra = {}) {
     if (nextTool && session.tool !== nextTool) {
       session.tool = nextTool;
       changed = true;
-    }
-
-    if (Object.prototype.hasOwnProperty.call(extra, 'templateAppId')) {
-      const templateAppId = typeof extra.templateAppId === 'string' ? extra.templateAppId.trim() : '';
-      if (templateAppId) {
-        if (session.templateAppId !== templateAppId) {
-          session.templateAppId = templateAppId;
-          changed = true;
-        }
-      } else if (session.templateAppId) {
-        delete session.templateAppId;
-        changed = true;
-      }
-    }
-
-    if (Object.prototype.hasOwnProperty.call(extra, 'templateAppName')) {
-      const templateAppName = typeof extra.templateAppName === 'string' ? extra.templateAppName.trim() : '';
-      if (templateAppName) {
-        if (session.templateAppName !== templateAppName) {
-          session.templateAppName = templateAppName;
-          changed = true;
-        }
-      } else if (session.templateAppName) {
-        delete session.templateAppName;
-        changed = true;
-      }
     }
 
     if (Object.prototype.hasOwnProperty.call(extra, 'templateAppliedAt')) {
@@ -2904,9 +3164,6 @@ export async function updateSessionRuntimePreferences(id, patch = {}) {
     return enrichSessionMeta(result.meta);
   }
 
-  if (toolChanged) {
-    await clearPersistedResumeIds(id);
-  }
   broadcastSessionInvalidation(id);
   if (shouldExposeSession(result.meta)) {
     broadcastSessionsInvalidation();
@@ -2914,11 +3171,21 @@ export async function updateSessionRuntimePreferences(id, patch = {}) {
   return enrichSessionMeta(result.meta);
 }
 
+async function hasBlockingInteractiveRun(session) {
+  if (!session || !isSessionRunning(session)) return false;
+  const runId = getSessionRunId(session);
+  if (!runId) return true;
+  const run = await getRun(runId);
+  if (!run || isTerminalRunState(run.state)) return false;
+  const manifest = await getRunManifest(runId);
+  return !isReplySelfRepairOperation(manifest);
+}
+
 export async function saveSessionAsTemplate(sessionId, name = '') {
   const session = await getSession(sessionId);
   if (!session) return null;
   if (session.visitorId) return null;
-  if (isSessionRunning(session)) return null;
+  if (await hasBlockingInteractiveRun(session)) return null;
 
   const [snapshot, contextHead] = await Promise.all([
     getHistorySnapshot(sessionId),
@@ -2949,40 +3216,38 @@ export async function saveSessionAsTemplate(sessionId, name = '') {
   });
 }
 
-export async function applyAppTemplateToSession(sessionId, appId) {
+export async function applyTemplateToSession(sessionId, templateId) {
   const session = await getSession(sessionId);
   if (!session) return null;
   if (session.visitorId) return null;
   if (isSessionRunning(session)) return null;
   if ((session.messageCount || 0) > 0) return null;
 
-  const app = await getApp(appId);
-  if (!app) return null;
+  const template = await getApp(templateId);
+  if (!template) return null;
 
   if (await sessionHasTemplateContextEvent(sessionId)) {
     return null;
   }
 
-  if (!app.templateContext?.content && !(app.systemPrompt || '').trim()) {
+  if (!template.templateContext?.content && !(template.systemPrompt || '').trim()) {
     return null;
   }
 
-  const templateFreshness = await resolveAppTemplateFreshness(app);
+  const templateFreshness = await resolveAppTemplateFreshness(template);
 
   const appliedAt = nowIso();
-  const updatedSession = await applySessionAppMetadata(sessionId, app, {
-    templateAppId: app.id,
-    templateAppName: app.name || '',
+  const updatedSession = await applySessionTemplateMetadata(sessionId, template, {
     templateAppliedAt: appliedAt,
   });
   if (!updatedSession) return null;
 
-  if (app.templateContext?.content) {
+  if (template.templateContext?.content) {
     await appendEvent(sessionId, {
       type: 'template_context',
-      templateName: app.name || 'Template',
-      appId: app.id,
-      content: app.templateContext.content,
+      templateId: template.id,
+      templateName: template.name || 'Template',
+      content: template.templateContext.content,
       ...templateFreshness,
       timestamp: Date.now(),
     });
@@ -3019,18 +3284,24 @@ export async function submitHttpMessage(sessionId, text, images, options = {}) {
     throw error;
   }
 
-  if (findQueuedFollowUpByRequest(sessionMeta, requestId) || hasRecentFollowUpRequestId(sessionMeta, requestId)) {
+  const existingQueuedFollowUp = findQueuedFollowUpByRequest(sessionMeta, requestId);
+  if (existingQueuedFollowUp || hasRecentFollowUpRequestId(sessionMeta, requestId)) {
     return {
       duplicate: true,
-      queued: !!findQueuedFollowUpByRequest(sessionMeta, requestId),
+      queued: !!existingQueuedFollowUp,
       run: null,
-      session: await getSession(sessionId),
+      session: await getSession(sessionId, {
+        includeQueuedMessages: !!existingQueuedFollowUp,
+      }),
     };
   }
+
+  const normalizedText = text.trim();
 
   let activeRun = null;
   let hasActiveRun = false;
   const hasPendingCompact = liveSessions.get(sessionId)?.pendingCompact === true;
+  const replySelfCheckPending = hasPendingReplySelfCheck(sessionId);
   const activeRunId = typeof sessionMeta?.activeRunId === 'string' ? sessionMeta.activeRunId : null;
 
   if (activeRunId) {
@@ -3045,8 +3316,7 @@ export async function submitHttpMessage(sessionId, text, images, options = {}) {
     }
   }
 
-  if ((hasActiveRun || hasPendingCompact || getFollowUpQueueCount(sessionMeta) > 0) && options.queueIfBusy !== false) {
-    const normalizedText = text.trim();
+  if ((hasActiveRun || hasPendingCompact || replySelfCheckPending || getFollowUpQueueCount(sessionMeta) > 0) && options.queueIfBusy !== false) {
     const queuedImages = options.preSavedAttachments?.length > 0
       ? sanitizeQueuedFollowUpAttachments(options.preSavedAttachments)
       : sanitizeQueuedFollowUpAttachments(await saveAttachments(images));
@@ -3068,7 +3338,7 @@ export async function submitHttpMessage(sessionId, text, images, options = {}) {
       return true;
     });
     const wasDuplicateQueueInsert = queuedMeta.changed === false;
-    if (!hasActiveRun && !hasPendingCompact) {
+    if (!hasActiveRun && !hasPendingCompact && !replySelfCheckPending) {
       scheduleQueuedFollowUpDispatch(sessionId);
     }
     broadcastSessionInvalidation(sessionId);
@@ -3076,25 +3346,25 @@ export async function submitHttpMessage(sessionId, text, images, options = {}) {
       duplicate: wasDuplicateQueueInsert,
       queued: true,
       run: null,
-      session: await getSession(sessionId) || (queuedMeta.meta ? await enrichSessionMetaForClient(queuedMeta.meta) : session),
+      session: await getSession(sessionId, {
+        includeQueuedMessages: true,
+      }) || (queuedMeta.meta ? await enrichSessionMetaForClient(queuedMeta.meta, {
+        includeQueuedMessages: true,
+      }) : session),
     };
   }
 
   const snapshot = await getHistorySnapshot(sessionId);
   const previousTool = session.tool;
   const effectiveTool = options.tool || session.tool;
-  const normalizedText = text.trim();
   const recordedUserText = typeof options.recordedUserText === 'string' && options.recordedUserText.trim()
     ? options.recordedUserText.trim()
     : normalizedText;
   const savedImages = options.preSavedAttachments?.length > 0
     ? sanitizeQueuedFollowUpAttachments(options.preSavedAttachments)
     : await saveAttachments(images);
-  const imageRefs = savedImages.map((img) => ({
-    filename: img.filename,
-    ...(img.originalName ? { originalName: img.originalName } : {}),
-    mimeType: img.mimeType,
-  }));
+  const sourceContext = normalizeSourceContext(options.sourceContext);
+  const imageRefs = buildMessageAttachmentRefs(savedImages);
   const isFirstRecordedUserMessage =
     options.recordUserMessage !== false
     && (snapshot.userMessageCount || 0) === 0;
@@ -3108,15 +3378,16 @@ export async function submitHttpMessage(sessionId, text, images, options = {}) {
   }
 
   if (effectiveTool !== session.tool) {
-    await clearPersistedResumeIds(sessionId);
     const updatedToolSession = await updateSessionTool(sessionId, effectiveTool);
     if (updatedToolSession) {
       session = updatedToolSession;
     }
   }
 
-  const persistedClaudeSessionId = options.freshThread === true ? null : (session.claudeSessionId || null);
-  const persistedCodexThreadId = options.freshThread === true ? null : (session.codexThreadId || null);
+  const {
+    claudeSessionId: persistedClaudeSessionId,
+    codexThreadId: persistedCodexThreadId,
+  } = resolveResumeState(effectiveTool, session, options);
 
   const run = await createRun({
     status: {
@@ -3175,8 +3446,23 @@ export async function submitHttpMessage(sessionId, text, images, options = {}) {
     const userEvent = messageEvent('user', recordedUserText, imageRefs.length > 0 ? imageRefs : undefined, {
       requestId,
       runId: run.id,
+      ...(sourceContext ? { sourceContext } : {}),
     });
     await appendEvent(sessionId, userEvent);
+
+    const toolDefinition = await getToolDefinitionAsync(effectiveTool);
+    const promptMode = toolDefinition?.promptMode === 'bare-user'
+      ? 'bare-user'
+      : 'default';
+    if (promptMode === 'default') {
+      const managerTurnContext = await buildManagerTurnContextText(session, normalizedText);
+      if (managerTurnContext) {
+        await appendEvent(sessionId, managerContextEvent(managerTurnContext, {
+          requestId,
+          runId: run.id,
+        }));
+      }
+    }
   }
 
   if (!options.internalOperation && isFirstRecordedUserMessage && isSessionAutoRenamePending(session)) {
@@ -3193,16 +3479,15 @@ export async function submitHttpMessage(sessionId, text, images, options = {}) {
     || !session.group
     || !session.description;
 
-  if (!options.internalOperation && options.recordUserMessage !== false && needsEarlySessionLabeling) {
+  if (!options.internalOperation && options.recordUserMessage !== false && !isInternalSession(session) && needsEarlySessionLabeling) {
     launchEarlySessionLabelSuggestion(sessionId, {
       id: sessionId,
       folder: session.folder,
       name: session.name || '',
       group: session.group || '',
       description: session.description || '',
-      appName: session.appName || '',
       sourceName: session.sourceName || '',
-      autoRenamePending: session.autoRenamePending,
+      autoRenamePending: false,
       tool: effectiveTool,
       model: options.model || undefined,
       effort: options.effort || undefined,
@@ -3269,9 +3554,12 @@ export async function forkSession(sessionId) {
   const child = await createSession(source.folder, source.tool, buildForkSessionName(source), {
     group: source.group || '',
     description: source.description || '',
-    appId: source.appId || '',
-    appName: source.appName || '',
+    sourceId: source.sourceId || '',
+    sourceName: source.sourceName || '',
+    templateId: source.templateId || '',
+    templateName: source.templateName || '',
     systemPrompt: source.systemPrompt || '',
+    activeAgreements: source.activeAgreements || [],
     userId: source.userId || '',
     userName: source.userName || '',
     forkedFromSessionId: source.id,
@@ -3308,6 +3596,64 @@ export async function forkSession(sessionId) {
 
   broadcastSessionsInvalidation();
   return getSession(child.id);
+}
+
+export async function delegateSession(sessionId, payload = {}) {
+  const source = await getSession(sessionId);
+  if (!source) return null;
+  if (source.visitorId) return null;
+
+  const task = typeof payload?.task === 'string' ? payload.task.trim() : '';
+  if (!task) {
+    throw new Error('task is required');
+  }
+
+  const requestedName = typeof payload?.name === 'string' ? payload.name.trim() : '';
+  const requestedTool = typeof payload?.tool === 'string' ? payload.tool.trim() : '';
+  const runInternally = payload?.internal === true;
+  const nextTool = requestedTool || source.tool;
+  const inheritRuntimePreferences = !requestedTool || requestedTool === source.tool;
+
+  const child = await createSession(source.folder, nextTool, requestedName || buildDelegatedSessionName(source, task), {
+    sourceId: source.sourceId || '',
+    sourceName: source.sourceName || '',
+    templateId: source.templateId || '',
+    templateName: source.templateName || '',
+    systemPrompt: source.systemPrompt || '',
+    activeAgreements: source.activeAgreements || [],
+    model: inheritRuntimePreferences ? source.model || '' : '',
+    effort: inheritRuntimePreferences ? source.effort || '' : '',
+    thinking: inheritRuntimePreferences && source.thinking === true,
+    userId: source.userId || '',
+    userName: source.userName || '',
+    ...(runInternally ? { internalRole: INTERNAL_SESSION_ROLE_AGENT_DELEGATE } : {}),
+  });
+  if (!child) return null;
+
+  const handoffText = buildDelegationHandoff({
+    source,
+    task,
+  });
+  const outcome = await submitHttpMessage(child.id, handoffText, [], {
+    requestId: createInternalRequestId('delegate'),
+    tool: requestedTool || undefined,
+    model: inheritRuntimePreferences ? source.model || undefined : undefined,
+    effort: inheritRuntimePreferences ? source.effort || undefined : undefined,
+    thinking: inheritRuntimePreferences && source.thinking === true,
+  });
+
+  if (!runInternally) {
+    await appendEvent(source.id, buildDelegationContextOperation(task, child));
+    await appendEvent(source.id, messageEvent('assistant', buildDelegationNoticeMessage(task, child), undefined, {
+      messageKind: 'session_delegate_notice',
+    }));
+    broadcastSessionInvalidation(source.id);
+  }
+
+  return {
+    session: outcome.session || await getSession(child.id) || child,
+    run: outcome.run || null,
+  };
 }
 
 export async function dropToolUse(sessionId) {
@@ -3352,7 +3698,7 @@ export async function compactSession(sessionId) {
     const run = await getRun(runId);
     if (run && !isTerminalRunState(run.state)) return false;
   }
-  return queueContextCompaction(sessionId, session, null, { automatic: false });
+  return queueContextCompaction(sessionId, session, null, { automatic: false }, getCompactionServices());
 }
 
 export function killAll() {

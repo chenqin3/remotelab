@@ -31,31 +31,31 @@ function readSessionsFile() {
 
 try {
   const ownerChat = await createSession(workspace, 'codex', 'Owner chat');
-  assert.equal(ownerChat.appId, 'chat', 'owner sessions should default to the built-in chat app');
+  assert.equal(ownerChat.sourceId, 'chat', 'owner sessions should persist chat as the canonical source id');
 
   const githubSession = await createSession(workspace, 'codex', 'GitHub issue triage', {
-    appId: 'github',
-    appName: 'GitHub',
+    sourceId: 'github',
+    sourceName: 'GitHub',
     group: 'GitHub',
   });
-  assert.equal(githubSession.appId, 'github');
-  assert.equal(githubSession.appName, 'GitHub');
+  assert.equal(githubSession.sourceId, 'github', 'connector-style sessions should persist a source id');
+  assert.equal(githubSession.sourceName, 'GitHub', 'connector-style sessions should persist a source name');
 
   const storedAfterCreate = readSessionsFile();
   assert.equal(
-    storedAfterCreate.find((entry) => entry.id === ownerChat.id)?.appId,
+    storedAfterCreate.find((entry) => entry.id === ownerChat.id)?.sourceId,
     'chat',
-    'newly created owner sessions should persist the default app id',
+    'newly created owner sessions should also persist the default source id',
   );
   assert.equal(
-    storedAfterCreate.find((entry) => entry.id === githubSession.id)?.appId,
+    storedAfterCreate.find((entry) => entry.id === githubSession.id)?.sourceId,
     'github',
-    'explicit app ids should persist as canonical session metadata',
+    'explicit connector source ids should persist as canonical session metadata',
   );
   assert.equal(
-    storedAfterCreate.find((entry) => entry.id === githubSession.id)?.appName,
+    storedAfterCreate.find((entry) => entry.id === githubSession.id)?.sourceName,
     'GitHub',
-    'session-scoped app names should persist for owner UI rendering',
+    'session-scoped source names should persist for owner UI rendering',
   );
 
   const legacySessionId = 'legacy_session_no_app';
@@ -81,45 +81,50 @@ try {
 
   const loadedLegacy = await getSession(legacySessionId);
   assert.equal(
-    loadedLegacy?.appId,
+    loadedLegacy?.sourceId,
     'chat',
-    'legacy owner sessions should read back through the default chat app',
+    'legacy owner sessions should be normalized onto the canonical chat source id',
   );
 
   const emailReuse = await createSession(workspace, 'codex', 'Reply via email', {
-    appId: 'email',
-    appName: 'Email',
+    sourceId: 'email',
+    sourceName: 'Email',
     externalTriggerId: 'email-thread:legacy-root',
     group: 'Mail',
   });
   assert.equal(emailReuse.id, legacyExternalId, 'external trigger reuse should keep the same session id');
-  assert.equal(emailReuse.appId, 'email', 'external trigger refresh should upgrade legacy sessions to the connector app scope');
-  assert.equal(emailReuse.appName, 'Email', 'external trigger refresh should also preserve the connector display name');
+  assert.equal(emailReuse.sourceId, 'email', 'external trigger refresh should also upgrade legacy sessions to the canonical source id');
+  assert.equal(emailReuse.sourceName, 'Email', 'external trigger refresh should also preserve the canonical source label');
 
   const storedAfterReuse = readSessionsFile();
   assert.equal(
-    storedAfterReuse.find((entry) => entry.id === legacyExternalId)?.appName,
+    storedAfterReuse.find((entry) => entry.id === legacyExternalId)?.sourceId,
+    'email',
+    'session reuse should persist canonical source ids for legacy sessions',
+  );
+  assert.equal(
+    storedAfterReuse.find((entry) => entry.id === legacyExternalId)?.sourceName,
     'Email',
-    'session reuse should persist connector display names for legacy sessions',
+    'session reuse should persist canonical source labels for legacy sessions',
   );
 
-  const chatSessions = await listSessions({ appId: 'chat' });
+  const chatSessions = await listSessions({ sourceId: 'chat' });
   assert.equal(chatSessions.some((session) => session.id === ownerChat.id), true);
   assert.equal(chatSessions.some((session) => session.id === legacySessionId), true);
   assert.equal(chatSessions.some((session) => session.id === githubSession.id), false);
 
-  const githubSessions = await listSessions({ appId: 'github' });
+  const githubSessions = await listSessions({ sourceId: 'github' });
   assert.deepEqual(
     githubSessions.map((session) => session.id),
     [githubSession.id],
-    'app-scoped listing should isolate GitHub sessions',
+    'source-scoped listing should isolate GitHub sessions',
   );
 
-  const emailSessions = await listSessions({ appId: 'email' });
+  const emailSessions = await listSessions({ sourceId: 'email' });
   assert.deepEqual(
     emailSessions.map((session) => session.id),
     [legacyExternalId],
-    'app-scoped listing should isolate email sessions',
+    'source-scoped listing should isolate email sessions',
   );
 } finally {
   killAll();

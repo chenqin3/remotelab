@@ -1,22 +1,25 @@
 #!/usr/bin/env node
-import http from 'http';
-import { CHAT_PORT, CHAT_BIND_HOST, SECURE_COOKIES, MEMORY_DIR } from './lib/config.mjs';
-import { handleRequest } from './chat/router.mjs';
-import { closeApiRequestLog, initApiRequestLog, startApiRequestLog } from './chat/api-request-log.mjs';
-import { attachWebSocket } from './chat/ws.mjs';
-import { killAll, startDetachedRunObservers } from './chat/session-manager.mjs';
 import { join } from 'path';
-import { ensureDir } from './chat/fs-utils.mjs';
 
-// Ensure memory directory structure exists
+const http = await import('http');
+const [{ CHAT_PORT, CHAT_BIND_HOST, SECURE_COOKIES, MEMORY_DIR }, { handleRequest }, apiRequestLog, ws, sessionManager, triggers, { ensureDir }] = await Promise.all([
+  import('./lib/config.mjs'),
+  import('./chat/router.mjs'),
+  import('./chat/api-request-log.mjs'),
+  import('./chat/ws.mjs'),
+  import('./chat/session-manager.mjs'),
+  import('./chat/triggers.mjs'),
+  import('./chat/fs-utils.mjs'),
+]);
+
 for (const dir of [MEMORY_DIR, join(MEMORY_DIR, 'tasks')]) {
   await ensureDir(dir);
 }
 
-await initApiRequestLog();
+await apiRequestLog.initApiRequestLog();
 
 const server = http.createServer((req, res) => {
-  const requestLog = startApiRequestLog(req, res);
+  const requestLog = apiRequestLog.startApiRequestLog(req, res);
   handleRequest(req, res).catch(err => {
     requestLog.markError(err);
     console.error('Unhandled request error:', err);
@@ -27,17 +30,21 @@ const server = http.createServer((req, res) => {
   });
 });
 
-attachWebSocket(server);
-try {
-  await startDetachedRunObservers();
-} catch (error) {
-  console.error('Failed to rehydrate detached runs on startup:', error);
-}
+ws.attachWebSocket(server);
+triggers.startTriggerScheduler();
+void (async () => {
+  try {
+    await sessionManager.startDetachedRunObservers();
+  } catch (error) {
+    console.error('Failed to rehydrate detached runs on startup:', error);
+  }
+})();
 
 async function shutdown() {
   console.log('Shutting down chat server...');
-  await closeApiRequestLog();
-  killAll();
+  await apiRequestLog.closeApiRequestLog();
+  triggers.stopTriggerScheduler();
+  sessionManager.killAll();
   process.exit(0);
 }
 process.on('SIGTERM', shutdown);

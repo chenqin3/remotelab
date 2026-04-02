@@ -1,97 +1,94 @@
 import { readFile, readdir } from 'fs/promises';
-import { readFileSync, readdirSync, statSync, watch } from 'fs';
+import { createReadStream, readFileSync, readdirSync, statSync, watch } from 'fs';
 import { homedir } from 'os';
 import { join, resolve, dirname, basename, extname, relative, isAbsolute, sep } from 'path';
 import { parse as parseUrl, fileURLToPath } from 'url';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
-import { SESSION_EXPIRY, CHAT_IMAGES_DIR, SECURE_COOKIES } from '../lib/config.mjs';
+import { CHAT_IMAGES_DIR, FILE_ASSET_STORAGE_ENABLED } from '../lib/config.mjs';
 import {
-  sessions, saveAuthSessionsAsync,
-  verifyTokenAsync, verifyPasswordAsync, generateToken,
-  parseCookies, setCookie, clearCookie,
-  setVisitorCookie, clearVisitorCookie,
-  getAuthSession, getVisitorAuthSession, refreshAuthSession,
+  getAuthSession, refreshAuthSession,
 } from '../lib/auth.mjs';
+import { normalizeInstallHandoffToken } from '../lib/install-handoffs.mjs';
 import { saveUiRuntimeSelection } from '../lib/runtime-selection.mjs';
 import { getAvailableToolsAsync, saveSimpleToolAsync } from '../lib/tools.mjs';
 import {
-  applyAppTemplateToSession,
+  appendAssistantMessage,
   cancelActiveRun,
   compactSession,
   createSession,
+  delegateSession,
   dropToolUse,
   forkSession,
   getHistory,
   getRunState,
+  resolveSavedAttachments,
+  saveAttachments,
   getSession,
-  getSessionBoardLayout,
-  getTaskBoardState,
   getSessionEventsAfter,
+  getSessionSourceContext,
+  getSessionTimelineEvents,
   listSessions,
-  rebuildSessionBoardLayout,
-  rebuildTaskBoardState,
   renameSession,
+  resolveAttachmentMimeType,
   saveSessionAsTemplate,
   sendMessage,
   setSessionArchived,
   setSessionPinned,
   submitHttpMessage,
+  updateSessionEntryMode,
+  updateSessionLastReviewedAt,
+  updateSessionGrouping,
+  updateSessionAgreements,
   updateSessionWorkflowClassification,
   updateSessionRuntimePreferences,
 } from './session-manager.mjs';
+import { normalizeSessionEntryMode } from './session-entry-mode.mjs';
 import {
-  importCodexSessionById,
-  importCodexSessions,
-} from './codex-import.mjs';
+  createTrigger,
+  deleteTrigger,
+  getTrigger,
+  listTriggers,
+  updateTrigger,
+} from './triggers.mjs';
 import {
   normalizeSessionWorkflowPriority,
   normalizeSessionWorkflowState,
 } from './session-workflow-state.mjs';
-import { appendEvent, readEventBody } from './history.mjs';
-import { messageEvent } from './normalizer.mjs';
+import { readEventBody } from './history.mjs';
 import { getPublicKey, addSubscription } from './push.mjs';
 import { getModelsForTool } from './models.mjs';
-import {
-  listApps,
-  getApp,
-  getAppByShareToken,
-  createApp,
-  updateApp,
-  deleteApp,
-  isBuiltinAppId,
-} from './apps.mjs';
-import {
-  createUser,
-  deleteUser,
-  getUser,
-  listUsers,
-  updateUser,
-} from './users.mjs';
-import {
-  createVisitor,
-  deleteVisitor,
-  getVisitorByShareToken,
-  listVisitors,
-  updateVisitor,
-} from './visitors.mjs';
+import { ensureOwnerBootstrapSessions } from './bootstrap-sessions.mjs';
 import { createShareSnapshot, getShareAsset, getShareSnapshot } from './shares.mjs';
 import { createSessionDetail, createSessionListItem } from './session-api-shapes.mjs';
+import { buildEventBlockEvents, buildSessionDisplayEvents } from './session-display-events.mjs';
 import { parseSessionGetRoute } from './session-route-utils.mjs';
-import { readBody } from '../lib/utils.mjs';
+import { escapeHtml, readBody } from '../lib/utils.mjs';
 import {
   getClientIp, isRateLimited, recordFailedAttempt, clearFailedAttempts,
   setSecurityHeaders, generateNonce, requireAuth,
 } from './middleware.mjs';
 import { pathExists, statOrNull } from './fs-utils.mjs';
 import { broadcastAll } from './ws-clients.mjs';
-import { broadcastOwners } from './ws-clients.mjs';
+import { handlePublicRoutes } from './router-public-routes.mjs';
+import { handleControlRoutes } from './router-control-routes.mjs';
+import { handleSessionMainRoutes } from './router-session-main-routes.mjs';
+import {
+  buildFileAssetDirectUrl,
+  createFileAssetUploadIntent,
+  finalizeFileAssetUpload,
+  getFileAsset,
+  getFileAssetBootstrapConfig,
+  getFileAssetForClient,
+  localizeFileAsset,
+  publishLocalFileAssetFromPath,
+} from './file-assets.mjs';
 
-// Paths (files are read from disk on each request for hot-reload)
+// Paths are resolved from the running project root on each request.
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const chatTemplatePath = join(__dirname, '..', 'templates', 'chat.html');
 const loginTemplatePath = join(__dirname, '..', 'templates', 'login.html');
-const shareTemplatePath = join(__dirname, '..', 'templates', 'share.html');
+const mobileInstallTemplatePath = join(__dirname, '..', 'templates', 'mobile-install.html');
 const staticDir = join(__dirname, '..', 'static');
 const packageJsonPath = join(__dirname, '..', 'package.json');
 const serviceBuildRoots = [
@@ -101,9 +98,6 @@ const serviceBuildRoots = [
   packageJsonPath,
 ];
 
-function isTemplateAppScopeId(appId) {
-  return /^app[_-]/i.test(typeof appId === 'string' ? appId.trim() : '');
-}
 const serviceBuildStatusPaths = ['chat', 'lib', 'chat-server.mjs', 'package.json'];
 
 const BUILD_INFO = loadBuildInfo();
@@ -111,33 +105,30 @@ const pageBuildRoots = [
   join(__dirname, '..', 'templates'),
   staticDir,
 ];
-const VISITOR_BROWSER_COOKIE_NAME = 'visitor_browser_id';
-const VISITOR_BROWSER_COOKIE_MAX_AGE_MS = 5 * 365 * 24 * 60 * 60 * 1000;
-const VISITOR_BROWSER_COOKIE_MAX_AGE_SECONDS = Math.max(1, Math.floor(VISITOR_BROWSER_COOKIE_MAX_AGE_MS / 1000));
-const VISITOR_BROWSER_COOKIE_SAME_SITE = 'Lax';
 let cachedPageBuildInfo = null;
 const frontendBuildWatchers = [];
 let frontendBuildInvalidationTimer = null;
+let ownerBootstrapSessionsPromise = null;
 
 async function listSessionsForClient(options = {}) {
-  const sessions = await listSessions({ ...options, includeBoardData: false });
-  return sessions.map(stripBoardDataFromSession);
+  const sessions = await listSessions(options);
+  return sessions.map(createClientSessionDetail);
 }
 
 async function listSessionListItemsForClient(options = {}) {
-  const sessions = await listSessions({ ...options, includeBoardData: false });
+  const sessions = await listSessions(options);
   return sessions.map(createSessionListItem);
 }
 
 async function getSessionForClient(id, options = {}) {
-  return stripBoardDataFromSession(await getSession(id, { ...options, includeBoardData: false }));
+  return createClientSessionDetail(await getSession(id, options));
 }
 
 async function getSessionListItemForClient(id, options = {}) {
-  return createSessionListItem(await getSession(id, { ...options, includeBoardData: false }));
+  return createSessionListItem(await getSession(id, options));
 }
 
-function stripBoardDataFromSession(session) {
+function createClientSessionDetail(session) {
   return createSessionDetail(session);
 }
 
@@ -200,11 +191,35 @@ function parseFormString(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+function parseFormJson(value, fallback) {
+  if (typeof value !== 'string' || !value.trim()) return fallback;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return fallback;
+  }
+}
+
 async function readSessionMessagePayload(req, pathname) {
   const contentType = String(req.headers['content-type'] || '').toLowerCase();
   if (!contentType.startsWith('multipart/form-data')) {
     const body = await readBody(req, MESSAGE_SUBMISSION_MAX_BYTES);
-    return JSON.parse(body);
+    const payload = JSON.parse(body);
+    const attachments = Array.isArray(payload?.attachments)
+      ? payload.attachments.filter(Boolean)
+      : (Array.isArray(payload?.images) ? payload.images.filter(Boolean) : []);
+    return {
+      requestId: typeof payload?.requestId === 'string' ? payload.requestId.trim() : '',
+      runId: typeof payload?.runId === 'string' ? payload.runId.trim() : '',
+      text: typeof payload?.text === 'string' ? payload.text : '',
+      tool: typeof payload?.tool === 'string' ? payload.tool.trim() : '',
+      model: typeof payload?.model === 'string' ? payload.model.trim() : '',
+      effort: typeof payload?.effort === 'string' ? payload.effort.trim() : '',
+      thinking: payload?.thinking === true,
+      source: typeof payload?.source === 'string' ? payload.source.trim() : '',
+      sourceContext: payload?.sourceContext && typeof payload.sourceContext === 'object' ? payload.sourceContext : null,
+      attachments,
+    };
   }
 
   const contentLength = getMultipartBodyLength(req);
@@ -219,25 +234,195 @@ async function readSessionMessagePayload(req, pathname) {
     duplex: 'half',
   });
   const formData = await formRequest.formData();
-  const images = [];
-  for (const entry of formData.getAll('images')) {
-    if (!entry || typeof entry.arrayBuffer !== 'function') continue;
-    images.push({
-      buffer: Buffer.from(await entry.arrayBuffer()),
-      mimeType: typeof entry.type === 'string' ? entry.type : '',
-      originalName: typeof entry.name === 'string' ? entry.name : '',
-    });
+  const attachments = [];
+  for (const fieldName of ['attachments', 'images']) {
+    for (const entry of formData.getAll(fieldName)) {
+      if (!entry || typeof entry.arrayBuffer !== 'function') continue;
+      attachments.push({
+        buffer: Buffer.from(await entry.arrayBuffer()),
+        mimeType: typeof entry.type === 'string' ? entry.type : '',
+        originalName: typeof entry.name === 'string' ? entry.name : '',
+      });
+    }
+  }
+
+  for (const fieldName of ['existingAttachments', 'existingImages']) {
+    const existingAttachments = parseFormJson(parseFormString(formData.get(fieldName)), []);
+    if (!Array.isArray(existingAttachments)) continue;
+    for (const image of existingAttachments) {
+      if (!image || typeof image !== 'object') continue;
+      if (typeof image.filename !== 'string' || !image.filename.trim()) continue;
+      attachments.push({
+        filename: image.filename.trim(),
+        originalName: parseFormString(image.originalName),
+        mimeType: parseFormString(image.mimeType),
+      });
+    }
+  }
+
+  for (const fieldName of ['externalAttachments', 'externalAssets']) {
+    const externalAssets = parseFormJson(parseFormString(formData.get(fieldName)), []);
+    if (!Array.isArray(externalAssets)) continue;
+    for (const asset of externalAssets) {
+      if (!asset || typeof asset !== 'object') continue;
+      if (typeof asset.assetId !== 'string' || !asset.assetId.trim()) continue;
+      attachments.push({
+        assetId: asset.assetId.trim(),
+        originalName: parseFormString(asset.originalName),
+        mimeType: parseFormString(asset.mimeType),
+        ...(parseFormString(asset.renderAs) === 'file' ? { renderAs: 'file' } : {}),
+      });
+    }
   }
 
   return {
     requestId: parseFormString(formData.get('requestId')),
+    runId: parseFormString(formData.get('runId')),
     text: parseFormString(formData.get('text')),
     tool: parseFormString(formData.get('tool')),
     model: parseFormString(formData.get('model')),
     effort: parseFormString(formData.get('effort')),
     thinking: parseFormString(formData.get('thinking')) === 'true',
-    images,
+    source: parseFormString(formData.get('source')),
+    sourceContext: parseFormJson(parseFormString(formData.get('sourceContext')), null),
+    attachments,
   };
+}
+
+async function resolveRequestedSessionAttachments(authSession, requestedAttachments = [], options = {}) {
+  const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
+  const allowLocalPaths = options?.allowLocalPaths === true;
+  const createdBy = typeof options?.createdBy === 'string' && options.createdBy.trim()
+    ? options.createdBy.trim()
+    : (authSession?.role === 'visitor' ? 'visitor' : 'owner');
+  const uploadedAttachments = requestedAttachments.filter((attachment) => Buffer.isBuffer(attachment?.buffer) || typeof attachment?.data === 'string');
+  const existingAttachments = requestedAttachments.filter((attachment) => typeof attachment?.filename === 'string' && attachment.filename.trim() && !attachment?.assetId);
+  const localPathAttachments = requestedAttachments.filter((attachment) => typeof attachment?.localPath === 'string' && attachment.localPath.trim());
+  const externalAssetAttachments = [];
+
+  if (localPathAttachments.length > 0 && !allowLocalPaths) {
+    const error = new Error('localPath attachments are not supported on this route');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  for (const attachment of localPathAttachments) {
+    if (!sessionId) {
+      const error = new Error('sessionId is required for localPath attachments');
+      error.statusCode = 400;
+      throw error;
+    }
+    const originalName = typeof attachment?.originalName === 'string' && attachment.originalName.trim()
+      ? attachment.originalName.trim()
+      : basename(attachment.localPath);
+    const mimeType = resolveAttachmentMimeType(
+      typeof attachment?.mimeType === 'string' ? attachment.mimeType.trim() : '',
+      originalName,
+    );
+    const published = await publishLocalFileAssetFromPath({
+      sessionId,
+      localPath: attachment.localPath,
+      originalName,
+      mimeType,
+      createdBy,
+    });
+    externalAssetAttachments.push({
+      assetId: published.id,
+      originalName,
+      mimeType,
+      ...(Number.isInteger(published?.sizeBytes) && published.sizeBytes > 0 ? { sizeBytes: published.sizeBytes } : {}),
+      ...(typeof attachment?.renderAs === 'string' && attachment.renderAs.trim() === 'file' ? { renderAs: 'file' } : {}),
+    });
+  }
+
+  for (const attachment of requestedAttachments) {
+    const assetId = typeof attachment?.assetId === 'string' ? attachment.assetId.trim() : '';
+    if (!assetId) continue;
+    const asset = await getFileAsset(assetId);
+    if (!asset) {
+      const error = new Error(`Unknown asset: ${assetId}`);
+      error.statusCode = 400;
+      throw error;
+    }
+    if (!(authSession && (
+      authSession.role === 'owner'
+      || (authSession.role === 'visitor' && authSession.sessionId === asset.sessionId)
+    ))) {
+      const error = new Error('Forbidden');
+      error.statusCode = 403;
+      throw error;
+    }
+    if (asset.status !== 'ready') {
+      const error = new Error(`Asset is not ready: ${assetId}`);
+      error.statusCode = 409;
+      throw error;
+    }
+    const localizedPath = typeof asset.localizedPath === 'string' && asset.localizedPath && await pathExists(asset.localizedPath)
+      ? asset.localizedPath
+      : '';
+    externalAssetAttachments.push({
+      assetId: asset.id,
+      ...(localizedPath ? {
+        savedPath: localizedPath,
+        filename: typeof attachment?.filename === 'string' && attachment.filename.trim()
+          ? attachment.filename.trim()
+          : basename(localizedPath),
+      } : {}),
+      originalName: typeof attachment?.originalName === 'string' && attachment.originalName.trim()
+        ? attachment.originalName.trim()
+        : asset.originalName,
+      mimeType: typeof attachment?.mimeType === 'string' && attachment.mimeType.trim()
+        ? attachment.mimeType.trim()
+        : asset.mimeType,
+      ...(Number.isInteger(asset?.sizeBytes) && asset.sizeBytes > 0 ? { sizeBytes: asset.sizeBytes } : {}),
+      ...(typeof attachment?.renderAs === 'string' && attachment.renderAs.trim() === 'file' ? { renderAs: 'file' } : {}),
+    });
+  }
+
+  const savedUploadedAttachments = uploadedAttachments.length > 0
+    ? await saveAttachments(uploadedAttachments)
+    : [];
+  const normalizedUploadedAttachments = await maybePublishSavedAttachmentsToFileAssets(savedUploadedAttachments, {
+    sessionId,
+    createdBy,
+  });
+
+  return [
+    ...(await resolveSavedAttachments(existingAttachments)),
+    ...normalizedUploadedAttachments,
+    ...externalAssetAttachments,
+  ];
+}
+
+async function maybePublishSavedAttachmentsToFileAssets(savedAttachments = [], options = {}) {
+  if (!FILE_ASSET_STORAGE_ENABLED) return savedAttachments;
+
+  const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
+  if (!sessionId || savedAttachments.length === 0) return savedAttachments;
+
+  try {
+    return await Promise.all(savedAttachments.map(async (attachment) => {
+      const published = await publishLocalFileAssetFromPath({
+        sessionId,
+        localPath: attachment.savedPath,
+        originalName: attachment.originalName,
+        mimeType: attachment.mimeType,
+        createdBy: options?.createdBy,
+      });
+      return {
+        assetId: published.id,
+        originalName: published.originalName || attachment.originalName,
+        mimeType: published.mimeType || attachment.mimeType,
+        ...(Number.isInteger(published?.sizeBytes) && published.sizeBytes > 0 ? { sizeBytes: published.sizeBytes } : {}),
+        ...(typeof attachment?.renderAs === 'string' && attachment.renderAs.trim() === 'file'
+          ? { renderAs: 'file' }
+          : {}),
+      };
+    }));
+  } catch (error) {
+    console.warn('Failed to offload uploaded attachments to object storage; keeping local attachments.', error);
+    return savedAttachments;
+  }
 }
 
 function getLatestMtimeMsSync(path) {
@@ -297,13 +482,13 @@ function loadBuildInfo() {
     }).trim();
   } catch {}
 
+  const runtimeMode = 'source';
   const serviceDirty = hasDirtyRepoPaths(serviceBuildStatusPaths);
-  const serviceFingerprint = serviceDirty
-    ? formatMtimeFingerprint(serviceBuildRoots.reduce(
-      (latestMtime, root) => Math.max(latestMtime, getLatestMtimeMsSync(root)),
-      0,
-    ))
-    : '';
+  const computedFingerprint = formatMtimeFingerprint(serviceBuildRoots.reduce(
+    (latestMtime, root) => Math.max(latestMtime, getLatestMtimeMsSync(root)),
+    0,
+  ));
+  const serviceFingerprint = serviceDirty ? computedFingerprint : '';
   const serviceRevisionBase = commit || '';
   const serviceRevisionLabel = serviceRevisionBase
     ? (serviceDirty ? `${serviceRevisionBase}*` : serviceRevisionBase)
@@ -333,6 +518,9 @@ function loadBuildInfo() {
     serviceAssetVersion,
     serviceLabel,
     serviceTitle,
+    runtimeMode,
+    releaseId: null,
+    releaseCreatedAt: null,
   };
 }
 
@@ -343,11 +531,21 @@ function renderPageTemplate(template, nonce, replacements = {}) {
     BUILD_LABEL: BUILD_INFO.label,
     BUILD_TITLE: BUILD_INFO.title,
     BUILD_JSON: serializeJsonForScript(BUILD_INFO),
+    PAGE_TITLE: 'RemoteLab Chat',
+    PAGE_HEAD_TAGS: '',
+    BODY_CLASS: '',
     BOOTSTRAP_JSON: serializeJsonForScript({ auth: null }),
+    EXTRA_BOOTSTRAP_SCRIPTS: '',
     ...replacements,
   };
+  if (!Object.prototype.hasOwnProperty.call(replacements, 'BOOTSTRAP_SCRIPT_TAGS')) {
+    merged.BOOTSTRAP_SCRIPT_TAGS = [
+      `<script nonce="${merged.NONCE}">window.__REMOTELAB_BUILD__ = ${merged.BUILD_JSON};</script>`,
+      `<script nonce="${merged.NONCE}">window.__REMOTELAB_BOOTSTRAP__ = ${merged.BOOTSTRAP_JSON};</script>`,
+    ].join('\n');
+  }
   return Object.entries(merged).reduce(
-    (output, [key, value]) => output.replace(new RegExp(`\\{\\{${key}\\}\\}`, 'g'), String(value ?? '')),
+    (output, [key, value]) => output.replace(new RegExp(`\\{\\{${key}\\}\\}`, 'g'), () => String(value ?? '')),
     template,
   );
 }
@@ -358,12 +556,19 @@ function buildTemplateReplacements(buildInfo) {
     BUILD_LABEL: buildInfo.label,
     BUILD_TITLE: buildInfo.title,
     BUILD_JSON: serializeJsonForScript(buildInfo),
+    STATUS_I18N_KEY: 'status.disconnected',
+    STATUS_TEXT: 'disconnected',
+    INPUT_PLACEHOLDER_I18N_KEY: 'input.placeholder.message',
+    INPUT_PLACEHOLDER_TEXT: 'Message...',
   };
 }
 
 function buildAuthInfo(authSession) {
   if (!authSession) return null;
   const info = { role: authSession.role === 'visitor' ? 'visitor' : 'owner' };
+  if (typeof authSession.preferredLanguage === 'string' && authSession.preferredLanguage.trim()) {
+    info.preferredLanguage = authSession.preferredLanguage.trim();
+  }
   if (info.role === 'visitor') {
     info.appId = authSession.appId;
     info.sessionId = authSession.sessionId;
@@ -375,141 +580,22 @@ function buildAuthInfo(authSession) {
 function buildChatPageBootstrap(authSession) {
   return {
     auth: buildAuthInfo(authSession),
+    assetUploads: getFileAssetBootstrapConfig(),
   };
 }
 
-function normalizeTemplateAppIds(appIds) {
-  if (!Array.isArray(appIds)) return [];
-  return [...new Set(appIds
-    .map((appId) => (typeof appId === 'string' ? appId.trim() : ''))
-    .filter(Boolean))];
-}
-
-async function resolveTemplateApps(appIds) {
-  const resolved = [];
-  for (const appId of normalizeTemplateAppIds(appIds)) {
-    const app = await getApp(appId);
-    if (!app || !isTemplateAppScopeId(app.id)) continue;
-    resolved.push(app);
+async function ensureOwnerStarterSessions() {
+  if (ownerBootstrapSessionsPromise) {
+    return ownerBootstrapSessionsPromise;
   }
-  return resolved;
-}
 
-async function normalizeSessionFolderInput(folder) {
-  const trimmed = typeof folder === 'string' && folder.trim() ? folder.trim() : '~';
-  const resolvedFolder = trimmed.startsWith('~')
-    ? join(homedir(), trimmed.slice(1))
-    : resolve(trimmed);
-  if (!await isDirectoryPath(resolvedFolder)) return null;
-  return trimmed.startsWith('~') ? trimmed : resolvedFolder;
-}
+  ownerBootstrapSessionsPromise = ensureOwnerBootstrapSessions();
 
-async function createOwnerTemplatedSession({ folder = '~', tool = '', name = '', app, userId = '', userName = '' } = {}) {
-  if (!app?.id || !isTemplateAppScopeId(app.id)) return null;
-  let session = await createSession(
-    folder,
-    tool || app.tool || 'codex',
-    name || app.name || 'Session',
-    {
-      appId: app.id,
-      appName: app.name || '',
-      sourceId: 'chat',
-      sourceName: 'Chat',
-      userId,
-      userName,
-    },
-  );
-  session = await applyAppTemplateToSession(session.id, app.id) || session;
-  if (app.welcomeMessage) {
-    await appendEvent(session.id, messageEvent('assistant', app.welcomeMessage));
-    session = await getSessionForClient(session.id) || session;
+  try {
+    return await ownerBootstrapSessionsPromise;
+  } finally {
+    ownerBootstrapSessionsPromise = null;
   }
-  return session;
-}
-
-async function ensureUserSeedSession(user, { folder = '~', tool = '' } = {}) {
-  if (!user?.id) return null;
-  const existing = (await listSessionsForClient({ includeVisitor: true })).find((session) => session.userId === user.id);
-  if (existing) return existing;
-  const app = await getApp(user.defaultAppId || user.appIds?.[0] || '');
-  if (!app || !isTemplateAppScopeId(app.id)) return null;
-  return createOwnerTemplatedSession({
-    folder,
-    tool: tool || app.tool || 'codex',
-    name: `${user.name || 'User'} · ${app.name || 'Session'}`,
-    app,
-    userId: user.id,
-    userName: user.name || '',
-  });
-}
-
-function getVisitorBrowserId(req) {
-  const cookies = parseCookies(req.headers.cookie || '');
-  return typeof cookies[VISITOR_BROWSER_COOKIE_NAME] === 'string'
-    ? cookies[VISITOR_BROWSER_COOKIE_NAME].trim()
-    : '';
-}
-
-function createVisitorBrowserId() {
-  return `browser_${generateToken().slice(0, 24)}`;
-}
-
-function setVisitorBrowserCookie(browserId) {
-  const secure = SECURE_COOKIES ? '; Secure' : '';
-  const expiry = new Date(Date.now() + VISITOR_BROWSER_COOKIE_MAX_AGE_MS);
-  return `${VISITOR_BROWSER_COOKIE_NAME}=${browserId}; HttpOnly${secure}; SameSite=${VISITOR_BROWSER_COOKIE_SAME_SITE}; Path=/; Max-Age=${VISITOR_BROWSER_COOKIE_MAX_AGE_SECONDS}; Expires=${expiry.toUTCString()}`;
-}
-
-function buildAppShareVisitorId(appId, browserId) {
-  const digest = createHash('sha256')
-    .update(`${appId || ''}:${browserId || ''}`)
-    .digest('hex');
-  return `visitor_${digest.slice(0, 24)}`;
-}
-
-function buildVisitorSessionExternalTriggerId(appId, visitorId) {
-  return `visitor_session:${appId || 'app'}:${visitorId || 'visitor'}`;
-}
-
-async function findReusableVisitorSession(appId, visitorId) {
-  if (!appId || !visitorId) return null;
-  const sessionsForApp = await listSessionsForClient({ includeVisitor: true, appId });
-  return sessionsForApp.find((session) => session.visitorId === visitorId && !session.archived)
-    || sessionsForApp.find((session) => session.visitorId === visitorId)
-    || null;
-}
-
-async function bootstrapPublicVisitorSession(app, { visitorId, visitorName = '', sessionName = '' } = {}) {
-  const existingSession = await findReusableVisitorSession(app?.id, visitorId);
-  const chatSession = await createSession(
-    '~',
-    app.tool || 'codex',
-    sessionName || app.name,
-    {
-      appId: app.id,
-      appName: app.name,
-      sourceId: 'chat',
-      sourceName: 'Chat',
-      visitorId,
-      visitorName,
-      systemPrompt: app.systemPrompt,
-      externalTriggerId: buildVisitorSessionExternalTriggerId(app.id, visitorId),
-    }
-  );
-  if (!existingSession && app.welcomeMessage) {
-    await appendEvent(chatSession.id, messageEvent('assistant', app.welcomeMessage));
-  }
-  const sessionToken = generateToken();
-  sessions.set(sessionToken, {
-    expiry: Date.now() + SESSION_EXPIRY,
-    role: 'visitor',
-    appId: app.id,
-    visitorId,
-    visitorName,
-    sessionId: chatSession.id,
-  });
-  await saveAuthSessionsAsync();
-  return { chatSession, sessionToken };
 }
 
 async function getLatestMtimeMs(path) {
@@ -628,6 +714,79 @@ function hasVersionedAssetTag(query = {}) {
   return getSingleQueryValue(query?.v).trim().length > 0;
 }
 
+function isAbsoluteAssetUrl(value = '') {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('//')) return true;
+  return /^[a-z][a-z0-9+.-]*:/i.test(trimmed);
+}
+
+function appendVersionTagToAssetUrl(assetUrl, versionTag) {
+  const normalizedUrl = String(assetUrl || '').trim();
+  const normalizedTag = String(versionTag || '').trim();
+  if (!normalizedUrl || !normalizedTag || isAbsoluteAssetUrl(normalizedUrl)) {
+    return normalizedUrl;
+  }
+
+  const hashIndex = normalizedUrl.indexOf('#');
+  const baseUrl = hashIndex >= 0 ? normalizedUrl.slice(0, hashIndex) : normalizedUrl;
+  const hash = hashIndex >= 0 ? normalizedUrl.slice(hashIndex) : '';
+  if (!baseUrl || /(?:^|[?&])v=/.test(baseUrl)) {
+    return normalizedUrl;
+  }
+
+  const separator = baseUrl.includes('?') ? '&' : '?';
+  return `${baseUrl}${separator}v=${encodeURIComponent(normalizedTag)}${hash}`;
+}
+
+function findQuotedImportUrl(line) {
+  const singleQuoteIndex = line.indexOf("'");
+  const doubleQuoteIndex = line.indexOf('"');
+  if (singleQuoteIndex < 0 && doubleQuoteIndex < 0) return null;
+
+  const useSingleQuote = singleQuoteIndex >= 0 && (doubleQuoteIndex < 0 || singleQuoteIndex < doubleQuoteIndex);
+  const startIndex = useSingleQuote ? singleQuoteIndex : doubleQuoteIndex;
+  const quote = useSingleQuote ? "'" : '"';
+  const endIndex = line.indexOf(quote, startIndex + 1);
+  if (endIndex < 0) return null;
+
+  return {
+    startIndex,
+    endIndex,
+    url: line.slice(startIndex + 1, endIndex),
+  };
+}
+
+function rewriteCssImportUrls(content, versionTag) {
+  const normalizedTag = String(versionTag || '').trim();
+  if (!normalizedTag) return content;
+
+  const source = Buffer.isBuffer(content)
+    ? content.toString('utf8')
+    : String(content || '');
+  if (!source.includes('@import')) return content;
+
+  let changed = false;
+  const rewrittenSource = source
+    .split('\n')
+    .map((line) => {
+      if (!line.includes('@import')) return line;
+      const quotedImport = findQuotedImportUrl(line);
+      if (!quotedImport?.url) return line;
+
+      const versionedAssetUrl = appendVersionTagToAssetUrl(quotedImport.url, normalizedTag);
+      if (!versionedAssetUrl || versionedAssetUrl === quotedImport.url) {
+        return line;
+      }
+
+      changed = true;
+      return `${line.slice(0, quotedImport.startIndex + 1)}${versionedAssetUrl}${line.slice(quotedImport.endIndex)}`;
+    })
+    .join('\n');
+
+  return changed ? rewrittenSource : content;
+}
+
 async function resolveStaticAsset(pathname, query = {}) {
   if (!pathname.startsWith('/')) return null;
 
@@ -673,6 +832,18 @@ function buildHeaders(headers = {}) {
     'X-RemoteLab-Build': BUILD_INFO.title,
     ...headers,
   };
+}
+
+function streamResponse(res, filepath, headers = {}) {
+  const stream = createReadStream(filepath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.writeHead(500, buildHeaders({ 'Content-Type': 'application/json' }));
+    }
+    res.end(JSON.stringify({ error: 'Failed to read file' }));
+  });
+  res.writeHead(200, buildHeaders(headers));
+  stream.pipe(res);
 }
 
 function writeJson(res, statusCode, payload) {
@@ -766,6 +937,7 @@ function createSessionSummaryRef(session) {
 function writeFileCached(req, res, contentType, body, {
   cacheControl = 'public, no-cache',
   vary,
+  headers,
 } = {}) {
   writeCachedResponse(req, res, {
     statusCode: 200,
@@ -773,6 +945,7 @@ function writeFileCached(req, res, contentType, body, {
     body,
     cacheControl,
     vary,
+    headers,
   });
 }
 
@@ -795,7 +968,11 @@ async function isDirectoryPath(path) {
   return (await statOrNull(path))?.isDirectory() === true;
 }
 
-function setShareSnapshotHeaders(res) {
+function setShareSnapshotHeaders(res, nonce = '') {
+  const scriptSrc = ["'self'"];
+  if (typeof nonce === 'string' && nonce) {
+    scriptSrc.push(`'nonce-${nonce}'`);
+  }
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
@@ -806,26 +983,126 @@ function setShareSnapshotHeaders(res) {
     "form-action 'none'",
     "frame-ancestors 'none'",
     "connect-src 'none'",
-    "script-src 'self'",
-    "style-src 'unsafe-inline'",
+    `script-src ${scriptSrc.join(' ')}`,
+    "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "media-src 'self' data: blob:",
     "font-src 'none'",
   ].join('; '));
 }
 
+function buildShareSnapshotClientPayload(snapshot) {
+  const timelineEvents = Array.isArray(snapshot?.events)
+    ? snapshot.events
+      .filter((event) => event && typeof event === 'object')
+      .map((event, index) => ({
+        ...event,
+        seq: Number.isInteger(event.seq) && event.seq > 0 ? event.seq : index + 1,
+      }))
+    : [];
+  const displayEvents = buildSessionDisplayEvents(timelineEvents, {
+    sessionRunning: false,
+  });
+  const eventBlocks = Object.create(null);
+  for (const event of displayEvents) {
+    if (event?.type !== 'thinking_block') continue;
+    const startSeq = Number.isInteger(event?.blockStartSeq) ? event.blockStartSeq : 0;
+    const endSeq = Number.isInteger(event?.blockEndSeq) ? event.blockEndSeq : 0;
+    if (startSeq < 1 || endSeq < startSeq) continue;
+    const key = `${startSeq}-${endSeq}`;
+    if (eventBlocks[key]) continue;
+    eventBlocks[key] = buildEventBlockEvents(timelineEvents, startSeq, endSeq);
+  }
+
+  return {
+    id: snapshot?.id,
+    version: snapshot?.version,
+    createdAt: snapshot?.createdAt || null,
+    session: snapshot?.session && typeof snapshot.session === 'object'
+      ? snapshot.session
+      : {},
+    view: snapshot?.view && typeof snapshot.view === 'object'
+      ? snapshot.view
+      : {},
+    eventCount: timelineEvents.length,
+    displayEvents,
+    eventBlocks,
+  };
+}
+
+function normalizePageText(value, fallback = '') {
+  if (typeof value !== 'string') return fallback;
+  const normalized = value.replace(/\s+/g, ' ').trim();
+  return normalized || fallback;
+}
+
+function getRequestOrigin(req) {
+  const forwardedProto = typeof req?.headers?.['x-forwarded-proto'] === 'string'
+    ? req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase()
+    : '';
+  const protocol = forwardedProto === 'http' || forwardedProto === 'https'
+    ? forwardedProto
+    : (req.socket?.encrypted ? 'https' : 'http');
+  const forwardedHost = typeof req?.headers?.['x-forwarded-host'] === 'string'
+    ? req.headers['x-forwarded-host'].split(',')[0].trim()
+    : '';
+  const host = forwardedHost || (typeof req?.headers?.host === 'string' ? req.headers.host.trim() : '');
+  return host ? `${protocol}://${host}` : '';
+}
+
+function getShareSnapshotPageDisplayName(snapshot) {
+  const sessionName = normalizePageText(snapshot?.session?.name);
+  if (sessionName) return sessionName;
+  const toolName = normalizePageText(snapshot?.session?.tool);
+  if (toolName) return toolName;
+  return 'Shared Snapshot';
+}
+
+function buildShareSnapshotPageReplacements(req, shareId, snapshot) {
+  const displayName = getShareSnapshotPageDisplayName(snapshot);
+  const pageTitle = `${displayName} · Shared Snapshot`;
+  const description = 'A read-only RemoteLab conversation snapshot.';
+  const origin = getRequestOrigin(req);
+  const shareUrl = origin ? `${origin}/share/${encodeURIComponent(shareId)}` : '';
+  const escapedDisplayName = escapeHtml(displayName);
+  const escapedDescription = escapeHtml(description);
+  const escapedShareUrl = shareUrl ? escapeHtml(shareUrl) : '';
+  return {
+    PAGE_TITLE: escapeHtml(pageTitle),
+    STATUS_I18N_KEY: 'status.readOnlySnapshot',
+    STATUS_TEXT: 'read-only snapshot',
+    INPUT_PLACEHOLDER_I18N_KEY: 'input.placeholder.readOnlySnapshot',
+    INPUT_PLACEHOLDER_TEXT: 'Read-only snapshot',
+    PAGE_HEAD_TAGS: [
+      `<meta name="description" content="${escapedDescription}">`,
+      `<meta property="og:type" content="website">`,
+      `<meta property="og:site_name" content="RemoteLab">`,
+      `<meta property="og:title" content="${escapedDisplayName}">`,
+      `<meta property="og:description" content="${escapedDescription}">`,
+      escapedShareUrl ? `<meta property="og:url" content="${escapedShareUrl}">` : '',
+      `<meta name="twitter:card" content="summary">`,
+      `<meta name="twitter:title" content="${escapedDisplayName}">`,
+      `<meta name="twitter:description" content="${escapedDescription}">`,
+    ].filter(Boolean).join('\n'),
+  };
+}
+
 async function writeSnapshotPage(req, res, shareId, {
+  snapshot = null,
   cacheControl,
   headers = {},
   failureText = 'Failed to load snapshot page',
 } = {}) {
-  setShareSnapshotHeaders(res);
+  const pageNonce = '';
+  setShareSnapshotHeaders(res, pageNonce);
   try {
     const pageBuildInfo = await getPageBuildInfo();
-    const sharePage = await readFile(shareTemplatePath, 'utf8');
-    const body = renderPageTemplate(sharePage, '', {
+    const sharePage = await readFile(chatTemplatePath, 'utf8');
+    const body = renderPageTemplate(sharePage, pageNonce, {
       ...buildTemplateReplacements(pageBuildInfo),
-      SHARE_PAYLOAD_URL: `/share-payload/${shareId}.js`,
+      ...(snapshot ? buildShareSnapshotPageReplacements(req, shareId, snapshot) : {}),
+      BODY_CLASS: 'visitor-mode share-snapshot-mode',
+      BOOTSTRAP_SCRIPT_TAGS: `<script src="../share-payload/${shareId}.js"></script>`,
     });
     writeCachedResponse(req, res, {
       statusCode: 200,
@@ -851,13 +1128,13 @@ function serializeJsonForScript(value) {
 
 function isOwnerOnlyRoute(pathname, method) {
   if (pathname === '/api/sessions' && (method === 'GET' || method === 'POST')) return true;
-  if (pathname === '/api/codex/import' && method === 'POST') return true;
-  if (pathname === '/api/board' && method === 'GET') return true;
-  if (pathname === '/api/board/rebuild' && method === 'POST') return true;
-  if (pathname === '/api/task-board' && method === 'GET') return true;
-  if (pathname === '/api/task-board/rebuild' && method === 'POST') return true;
+  if ((pathname === '/api/import/external' || pathname === '/api/codex/import') && method === 'POST') return true;
+  if (pathname === '/api/triggers' && (method === 'GET' || method === 'POST')) return true;
+  if (pathname.startsWith('/api/triggers/') && ['GET', 'PATCH', 'DELETE'].includes(method)) return true;
   if (pathname.startsWith('/api/sessions/') && pathname.endsWith('/share') && method === 'POST') return true;
   if (pathname.startsWith('/api/sessions/') && pathname.endsWith('/fork') && method === 'POST') return true;
+  if (pathname.startsWith('/api/sessions/') && pathname.endsWith('/delegate') && method === 'POST') return true;
+  if (pathname.startsWith('/api/sessions/') && pathname.endsWith('/import-external') && method === 'POST') return true;
   if (pathname.startsWith('/api/sessions/') && pathname.endsWith('/import-codex') && method === 'POST') return true;
   if (pathname.startsWith('/api/sessions/') && method === 'PATCH') return true;
   if (pathname === '/api/models' && method === 'GET') return true;
@@ -866,16 +1143,26 @@ function isOwnerOnlyRoute(pathname, method) {
   if (pathname === '/api/browse' && method === 'GET') return true;
   if (pathname === '/api/push/vapid-public-key' && method === 'GET') return true;
   if (pathname === '/api/push/subscribe' && method === 'POST') return true;
-  if (pathname === '/api/apps') return true;
-  if (pathname.startsWith('/api/apps/')) return true;
-  if (pathname === '/api/users') return true;
-  if (pathname.startsWith('/api/users/')) return true;
   return false;
 }
 
 function parseSharePayloadRoute(pathname) {
   const match = /^\/share-payload\/(snap_[a-f0-9]{48})\.js$/.exec(pathname || '');
   return match ? match[1] : null;
+}
+
+function parseTriggerRoute(pathname) {
+  const match = /^\/api\/triggers\/(trg_[a-f0-9]{24})$/.exec(pathname || '');
+  return match ? match[1] : null;
+}
+
+function parseFileAssetRoute(pathname) {
+  const match = /^\/api\/assets\/(fasset_[a-f0-9]{24})(?:\/(download|finalize))?$/.exec(pathname || '');
+  if (!match) return null;
+  return {
+    assetId: match[1],
+    action: match[2] || null,
+  };
 }
 
 function parseShareAssetRoute(pathname) {
@@ -892,7 +1179,11 @@ export async function handleRequest(req, res) {
   const staticAsset = await resolveStaticAsset(pathname, parsedUrl.query);
   if (staticAsset) {
     try {
-      const content = await readFile(staticAsset.filepath);
+      const versionTag = getSingleQueryValue(parsedUrl.query?.v).trim();
+      const content = rewriteCssImportUrls(
+        await readFile(staticAsset.filepath),
+        staticAsset.contentType.startsWith('text/css') ? versionTag : '',
+      );
       writeFileCached(req, res, staticAsset.contentType, content, {
         cacheControl: staticAsset.cacheControl,
       });
@@ -906,239 +1197,55 @@ export async function handleRequest(req, res) {
   const nonce = generateNonce();
   setSecurityHeaders(res, nonce);
 
-  // Token auth via query
-  const queryToken = parsedUrl.query.token;
-  if (queryToken) {
-    const ip = getClientIp(req);
-    if (isRateLimited(ip)) {
-      res.writeHead(429, { 'Content-Type': 'text/plain', 'Retry-After': '60' });
-      res.end('Too many failed attempts. Please try again later.');
-      return;
-    }
-    if (await verifyTokenAsync(queryToken)) {
-      clearFailedAttempts(ip);
-      const sessionToken = generateToken();
-      sessions.set(sessionToken, { expiry: Date.now() + SESSION_EXPIRY, role: 'owner' });
-      await saveAuthSessionsAsync();
-      res.writeHead(302, { 'Location': '/', 'Set-Cookie': setCookie(sessionToken) });
-      res.end();
-    } else {
-      recordFailedAttempt(ip);
-      res.writeHead(302, { 'Location': '/login' });
-      res.end();
-    }
-    return;
-  }
-
-  // Login — POST (form submit)
-  if (pathname === '/login' && req.method === 'POST') {
-    const ip = getClientIp(req);
-    if (isRateLimited(ip)) {
-      res.writeHead(429, { 'Content-Type': 'text/plain', 'Retry-After': '60' });
-      res.end('Too many failed attempts. Please try again later.');
-      return;
-    }
-    let body;
-    try { body = await readBody(req, 4096); } catch { body = ''; }
-    const params = new URLSearchParams(body);
-    const type = params.get('type');
-    let valid = false;
-    if (type === 'token') {
-      valid = await verifyTokenAsync(params.get('token') || '');
-    } else if (type === 'password') {
-      valid = await verifyPasswordAsync(params.get('username') || '', params.get('password') || '');
-    }
-    if (valid) {
-      clearFailedAttempts(ip);
-      const sessionToken = generateToken();
-      sessions.set(sessionToken, { expiry: Date.now() + SESSION_EXPIRY, role: 'owner' });
-      await saveAuthSessionsAsync();
-      res.writeHead(302, { 'Location': '/', 'Set-Cookie': setCookie(sessionToken) });
-    } else {
-      recordFailedAttempt(ip);
-      const mode = type === 'password' ? 'pw' : 'token';
-      res.writeHead(302, { 'Location': `/login?error=1&mode=${mode}` });
-    }
-    res.end();
-    return;
-  }
-
-  // Login — GET (show form)
-  if (pathname === '/login') {
-    const hasError = parsedUrl.query.error === '1';
-    const mode = parsedUrl.query.mode === 'token' ? 'token' : 'pw';
-    let loginHtml;
-    const pageBuildInfo = await getPageBuildInfo();
-    try { loginHtml = await readFile(loginTemplatePath, 'utf8'); } catch { loginHtml = '<h1>Login template missing</h1>'; }
-    res.writeHead(200, buildHeaders({
-      'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'private, no-store, max-age=0, must-revalidate',
-      'Pragma': 'no-cache',
-      'Expires': '0',
-    }));
-    res.end(renderPageTemplate(loginHtml, nonce, {
-      ...buildTemplateReplacements(pageBuildInfo),
-      ERROR_CLASS: hasError ? '' : 'hidden',
-      MODE: mode,
-    }));
-    return;
-  }
-
-  // Logout — clear both owner and visitor session cookies
-  if (pathname === '/logout') {
-    const cookies = parseCookies(req.headers.cookie || '');
-    const ownerToken = cookies.session_token;
-    const visitorToken = cookies.visitor_session_token;
-    if (ownerToken) { sessions.delete(ownerToken); }
-    if (visitorToken) { sessions.delete(visitorToken); }
-    if (ownerToken || visitorToken) { await saveAuthSessionsAsync(); }
-    res.writeHead(302, {
-      'Location': '/login',
-      'Set-Cookie': [clearCookie(), clearVisitorCookie()],
-    });
-    res.end();
-    return;
-  }
-
-  // ---- App visitor entry point (before auth check — visitors aren't authenticated yet) ----
-  if (pathname.startsWith('/app/') && req.method === 'GET') {
-    const shareToken = pathname.slice('/app/'.length);
-    if (!shareToken) {
-      res.writeHead(404, buildHeaders({ 'Content-Type': 'text/plain' }));
-      res.end('Not Found');
-      return;
-    }
-    const app = await getAppByShareToken(shareToken);
-    if (!app) {
-      res.writeHead(404, buildHeaders({ 'Content-Type': 'text/plain' }));
-      res.end('App not found');
-      return;
-    }
-    const visitorBrowserId = getVisitorBrowserId(req) || createVisitorBrowserId();
-    const visitorId = buildAppShareVisitorId(app.id, visitorBrowserId);
-    const { sessionToken } = await bootstrapPublicVisitorSession(app, { visitorId, sessionName: app.name });
-    res.writeHead(302, {
-      'Location': '/?visitor=1',
-      'Set-Cookie': [
-        setVisitorCookie(sessionToken),
-        setVisitorBrowserCookie(visitorBrowserId),
-      ],
-    });
-    res.end();
-    return;
-  }
-
-  if (pathname.startsWith('/visitor/') && req.method === 'GET') {
-    const shareToken = pathname.slice('/visitor/'.length);
-    if (!shareToken) {
-      res.writeHead(404, buildHeaders({ 'Content-Type': 'text/plain' }));
-      res.end('Not Found');
-      return;
-    }
-    const visitor = await getVisitorByShareToken(shareToken);
-    if (!visitor) {
-      res.writeHead(404, buildHeaders({ 'Content-Type': 'text/plain' }));
-      res.end('Visitor link not found');
-      return;
-    }
-    const app = await getApp(visitor.appId);
-    if (!app || app.shareEnabled === false) {
-      res.writeHead(404, buildHeaders({ 'Content-Type': 'text/plain' }));
-      res.end('Assigned app not found');
-      return;
-    }
-    const { sessionToken } = await bootstrapPublicVisitorSession(app, {
-      visitorId: visitor.id,
-      visitorName: visitor.name || '',
-      sessionName: `${visitor.name || 'Visitor'} · ${app.name || 'App'}`,
-    });
-    res.writeHead(302, {
-      'Location': '/?visitor=1',
-      'Set-Cookie': setVisitorCookie(sessionToken),
-    });
-    res.end();
-    return;
-  }
-
-  const sharePayloadId = parseSharePayloadRoute(pathname);
-  if (sharePayloadId && req.method === 'GET') {
-    const snapshot = await getShareSnapshot(sharePayloadId);
-    if (!snapshot) {
-      res.writeHead(404, buildHeaders({
-        'Content-Type': 'text/plain',
-        'Cache-Control': 'no-store, max-age=0, must-revalidate',
-      }));
-      res.end('Shared snapshot not found');
-      return;
-    }
-    const body = `window.__REMOTELAB_SHARE__ = ${serializeJsonForScript(snapshot)};`;
-    writeCachedResponse(req, res, {
-      statusCode: 200,
-      contentType: 'application/javascript; charset=utf-8',
-      body,
-      cacheControl: SHARE_RESOURCE_CACHE_CONTROL,
-      headers: {
-        'X-Robots-Tag': 'noindex, nofollow, noarchive',
-      },
-    });
-    return;
-  }
-
-  const shareAssetRoute = parseShareAssetRoute(pathname);
-  if (shareAssetRoute && req.method === 'GET') {
-    const asset = await getShareAsset(shareAssetRoute.shareId, shareAssetRoute.assetId);
-    if (!asset) {
-      res.writeHead(404, buildHeaders({
-        'Content-Type': 'text/plain',
-        'Cache-Control': 'no-store, max-age=0, must-revalidate',
-      }));
-      res.end('Shared asset not found');
-      return;
-    }
+  if (pathname === '/manifest.install.json' && req.method === 'GET') {
     try {
-      const content = await readFile(asset.filepath);
-      writeFileCached(req, res, asset.mimeType, content, {
-        cacheControl: SHARE_RESOURCE_CACHE_CONTROL,
+      const manifestTemplate = JSON.parse(await readFile(join(staticDir, 'manifest.json'), 'utf8'));
+      const handoffToken = normalizeInstallHandoffToken(getSingleQueryValue(parsedUrl.query?.h));
+      const manifest = {
+        ...manifestTemplate,
+        start_url: handoffToken
+          ? `m/install?h=${encodeURIComponent(handoffToken)}`
+          : 'm/install',
+      };
+      writeCachedResponse(req, res, {
+        statusCode: 200,
+        contentType: 'application/manifest+json',
+        body: JSON.stringify(manifest, null, 2),
+        cacheControl: 'private, no-store, max-age=0, must-revalidate',
+        headers: {
+          'Referrer-Policy': 'no-referrer',
+          'X-Robots-Tag': 'noindex, nofollow, noarchive',
+        },
       });
     } catch {
-      res.writeHead(404, buildHeaders({
-        'Content-Type': 'text/plain',
-        'Cache-Control': 'no-store, max-age=0, must-revalidate',
-      }));
-      res.end('Shared asset not found');
+      res.writeHead(500, buildHeaders({ 'Content-Type': 'text/plain' }));
+      res.end('Failed to load install manifest');
     }
     return;
   }
 
-  if (pathname.startsWith('/share/') && req.method === 'GET') {
-    const shareId = pathname.slice('/share/'.length);
-    const snapshot = await getShareSnapshot(shareId);
-    if (!snapshot) {
-      res.writeHead(404, buildHeaders({
-        'Content-Type': 'text/plain',
-        'Cache-Control': 'no-store, max-age=0, must-revalidate',
-      }));
-      res.end('Shared snapshot not found');
-      return;
-    }
-    await writeSnapshotPage(req, res, shareId, {
-      cacheControl: SHARE_RESOURCE_CACHE_CONTROL,
-      failureText: 'Failed to load share page',
-    });
-    return;
-  }
-
-  if (pathname === '/api/build-info' && req.method === 'GET') {
-    const pageBuildInfo = await getPageBuildInfo();
-    writeJsonCached(req, res, pageBuildInfo, {
-      cacheControl: 'no-store, max-age=0, must-revalidate',
-      vary: '',
-      headers: {
-        'X-RemoteLab-Asset-Version': pageBuildInfo.assetVersion,
-        'X-RemoteLab-Service-Build': pageBuildInfo.serviceTitle,
-        'X-RemoteLab-Frontend-Build': pageBuildInfo.frontendTitle,
-      },
-    });
+  if (await handlePublicRoutes({
+    req,
+    res,
+    parsedUrl,
+    pathname,
+    nonce,
+    loginTemplatePath,
+    mobileInstallTemplatePath,
+    getPageBuildInfo,
+    buildHeaders,
+    renderPageTemplate,
+    buildTemplateReplacements,
+    parseSharePayloadRoute,
+    buildShareSnapshotClientPayload,
+    serializeJsonForScript,
+    writeCachedResponse,
+    SHARE_RESOURCE_CACHE_CONTROL,
+    parseShareAssetRoute,
+    writeFileCached,
+    writeSnapshotPage,
+    writeJsonCached,
+  })) {
     return;
   }
 
@@ -1153,1150 +1260,47 @@ export async function handleRequest(req, res) {
   // ---- API endpoints ----
 
   const sessionGetRoute = req.method === 'GET' ? parseSessionGetRoute(pathname) : null;
+  const triggerId = parseTriggerRoute(pathname);
+  const fileAssetRoute = parseFileAssetRoute(pathname);
 
-  if (sessionGetRoute?.kind === 'list' || sessionGetRoute?.kind === 'archived-list') {
-    const includeVisitor = authSession?.role === 'owner'
-      && ['1', 'true', 'yes'].includes(String(parsedUrl.query.includeVisitor || '').toLowerCase());
-    const view = typeof parsedUrl.query.view === 'string'
-      ? String(parsedUrl.query.view || '').trim().toLowerCase()
-      : '';
-    const sessionList = await listSessionListItemsForClient({
-      includeVisitor,
-      includeArchived: true,
-      appId: typeof parsedUrl.query.appId === 'string' ? parsedUrl.query.appId : '',
-      sourceId: typeof parsedUrl.query.sourceId === 'string' ? parsedUrl.query.sourceId : '',
-    });
-    const folderFilter = parsedUrl.query.folder;
-    const filtered = folderFilter
-      ? sessionList.filter((session) => session.folder === folderFilter)
-      : sessionList;
-    const archivedSessions = filtered.filter((session) => session?.archived === true);
-    const activeSessions = filtered.filter((session) => session?.archived !== true);
-    const targetSessions = sessionGetRoute.kind === 'archived-list'
-      ? archivedSessions
-      : activeSessions;
-    const sessionRefs = targetSessions.map(createSessionSummaryRef).filter((ref) => ref?.id);
-    if (view === 'refs') {
-      writeJsonCached(req, res, {
-        sessionRefs,
-        archivedCount: archivedSessions.length,
-      });
-      return;
-    }
-    writeJsonCached(req, res, {
-      sessions: targetSessions,
-      archivedCount: archivedSessions.length,
-    });
+  if (await handleSessionMainRoutes({
+    req,
+    res,
+    parsedUrl,
+    pathname,
+    authSession,
+    sessionGetRoute,
+    ensureOwnerStarterSessions,
+    createSessionSummaryRef,
+    immutablePrivateEventCacheControl: IMMUTABLE_PRIVATE_EVENT_CACHE_CONTROL,
+    isDirectoryPath,
+    readSessionMessagePayload,
+    requireSessionAccess,
+    resolveRequestedSessionAttachments,
+    writeJson,
+    writeJsonCached,
+  })) {
     return;
   }
 
-  if (pathname === '/api/board' && req.method === 'GET') {
-    writeJsonCached(req, res, { board: await getSessionBoardLayout() });
-    return;
-  }
-
-  if (pathname === '/api/board/rebuild' && req.method === 'POST') {
-    let body = {};
-    try {
-      const raw = await readBody(req, 10240);
-      body = raw ? JSON.parse(raw) : {};
-    } catch {
-      body = {};
-    }
-
-    const result = await rebuildSessionBoardLayout({
-      sessionId: typeof body?.sessionId === 'string' ? body.sessionId : '',
-    });
-    writeJson(res, 200, result);
-    return;
-  }
-
-  if (pathname === '/api/task-board' && req.method === 'GET') {
-    writeJsonCached(req, res, { taskBoard: await getTaskBoardState() });
-    return;
-  }
-
-  if (pathname === '/api/task-board/rebuild' && req.method === 'POST') {
-    let body = {};
-    try {
-      const raw = await readBody(req, 10240);
-      body = raw ? JSON.parse(raw) : {};
-    } catch {
-      body = {};
-    }
-
-    const result = await rebuildTaskBoardState({
-      sessionId: typeof body?.sessionId === 'string' ? body.sessionId : '',
-    });
-    writeJson(res, 200, result);
-    return;
-  }
-
-  if (sessionGetRoute?.kind === 'detail') {
-    const { sessionId } = sessionGetRoute;
-    if (!requireSessionAccess(res, authSession, sessionId)) return;
-    const view = typeof parsedUrl.query.view === 'string'
-      ? String(parsedUrl.query.view || '').trim().toLowerCase()
-      : '';
-    const session = view === 'summary' || view === 'sidebar'
-      ? await getSessionListItemForClient(sessionId)
-      : await getSessionForClient(sessionId, { includeQueuedMessages: true });
-    if (!session) {
-      writeJson(res, 404, { error: 'Session not found' });
-      return;
-    }
-    writeJsonCached(req, res, { session });
-    return;
-  }
-
-  if (sessionGetRoute?.kind === 'events') {
-    const { sessionId } = sessionGetRoute;
-    if (!requireSessionAccess(res, authSession, sessionId)) return;
-    const events = await getSessionEventsAfter(sessionId, 0);
-    writeJsonCached(req, res, { sessionId, events });
-    return;
-  }
-
-  if (sessionGetRoute?.kind === 'event-body') {
-    const { sessionId, seq } = sessionGetRoute;
-    if (!requireSessionAccess(res, authSession, sessionId)) return;
-    const body = await readEventBody(sessionId, seq);
-    if (!body) {
-      writeJson(res, 404, { error: 'Event body not found' });
-      return;
-    }
-    writeJsonCached(req, res, { body }, {
-      cacheControl: IMMUTABLE_PRIVATE_EVENT_CACHE_CONTROL,
-      vary: '',
-    });
-    return;
-  }
-
-  if (pathname === '/api/codex/import' && req.method === 'POST') {
-    if (authSession?.role === 'visitor') {
-      writeJson(res, 403, { error: 'Owner access required' });
-      return;
-    }
-    const result = await importCodexSessions();
-    broadcastOwners({ type: 'sessions_invalidated' });
-    writeJson(res, 200, { result });
-    return;
-  }
-
-  if (pathname.startsWith('/api/sessions/') && req.method === 'PATCH') {
-    const parts = pathname.split('/').filter(Boolean);
-    const sessionId = parts[2];
-    if (parts.length !== 3 || parts[0] !== 'api' || parts[1] !== 'sessions' || !sessionId) {
-      writeJson(res, 400, { error: 'Invalid session path' });
-      return;
-    }
-    if (!requireSessionAccess(res, authSession, sessionId)) return;
-    let body;
-    try { body = await readBody(req, 10240); } catch {
-      writeJson(res, 400, { error: 'Bad request' });
-      return;
-    }
-    let patch;
-    try { patch = JSON.parse(body); } catch {
-      writeJson(res, 400, { error: 'Invalid request body' });
-      return;
-    }
-    const hasArchivedPatch = Object.prototype.hasOwnProperty.call(patch || {}, 'archived');
-    const hasPinnedPatch = Object.prototype.hasOwnProperty.call(patch || {}, 'pinned');
-    const hasToolPatch = Object.prototype.hasOwnProperty.call(patch || {}, 'tool');
-    const hasModelPatch = Object.prototype.hasOwnProperty.call(patch || {}, 'model');
-    const hasEffortPatch = Object.prototype.hasOwnProperty.call(patch || {}, 'effort');
-    const hasThinkingPatch = Object.prototype.hasOwnProperty.call(patch || {}, 'thinking');
-    const hasWorkflowStatePatch = Object.prototype.hasOwnProperty.call(patch || {}, 'workflowState');
-    const hasWorkflowPriorityPatch = Object.prototype.hasOwnProperty.call(patch || {}, 'workflowPriority');
-    if (hasArchivedPatch && typeof patch.archived !== 'boolean') {
-      writeJson(res, 400, { error: 'archived must be a boolean' });
-      return;
-    }
-    if (hasPinnedPatch && typeof patch.pinned !== 'boolean') {
-      writeJson(res, 400, { error: 'pinned must be a boolean' });
-      return;
-    }
-    if (hasToolPatch && typeof patch.tool !== 'string') {
-      writeJson(res, 400, { error: 'tool must be a string' });
-      return;
-    }
-    if (hasModelPatch && typeof patch.model !== 'string') {
-      writeJson(res, 400, { error: 'model must be a string' });
-      return;
-    }
-    if (hasEffortPatch && typeof patch.effort !== 'string') {
-      writeJson(res, 400, { error: 'effort must be a string' });
-      return;
-    }
-    if (hasThinkingPatch && typeof patch.thinking !== 'boolean') {
-      writeJson(res, 400, { error: 'thinking must be a boolean' });
-      return;
-    }
-    if (hasWorkflowStatePatch && patch.workflowState !== null && typeof patch.workflowState !== 'string') {
-      writeJson(res, 400, { error: 'workflowState must be a string or null' });
-      return;
-    }
-    if (hasWorkflowPriorityPatch && patch.workflowPriority !== null && typeof patch.workflowPriority !== 'string') {
-      writeJson(res, 400, { error: 'workflowPriority must be a string or null' });
-      return;
-    }
-    if (
-      hasWorkflowStatePatch
-      && patch.workflowState !== null
-      && String(patch.workflowState).trim()
-      && !normalizeSessionWorkflowState(String(patch.workflowState))
-    ) {
-      writeJson(res, 400, { error: 'workflowState must be parked, waiting_user, or done' });
-      return;
-    }
-    if (
-      hasWorkflowPriorityPatch
-      && patch.workflowPriority !== null
-      && String(patch.workflowPriority).trim()
-      && !normalizeSessionWorkflowPriority(String(patch.workflowPriority))
-    ) {
-      writeJson(res, 400, { error: 'workflowPriority must be high, medium, or low' });
-      return;
-    }
-    let session = null;
-    if (typeof patch.name === 'string' && patch.name.trim()) {
-      session = await renameSession(sessionId, patch.name.trim());
-    }
-    if (hasArchivedPatch) {
-      session = await setSessionArchived(sessionId, patch.archived) || session;
-    }
-    if (hasPinnedPatch) {
-      session = await setSessionPinned(sessionId, patch.pinned) || session;
-    }
-    if (hasWorkflowStatePatch || hasWorkflowPriorityPatch) {
-      session = await updateSessionWorkflowClassification(sessionId, {
-        ...(hasWorkflowStatePatch ? { workflowState: patch.workflowState || '' } : {}),
-        ...(hasWorkflowPriorityPatch ? { workflowPriority: patch.workflowPriority || '' } : {}),
-      }) || session;
-    }
-    if (hasToolPatch || hasModelPatch || hasEffortPatch || hasThinkingPatch) {
-      session = await updateSessionRuntimePreferences(sessionId, {
-        ...(hasToolPatch ? { tool: patch.tool } : {}),
-        ...(hasModelPatch ? { model: patch.model } : {}),
-        ...(hasEffortPatch ? { effort: patch.effort } : {}),
-        ...(hasThinkingPatch ? { thinking: patch.thinking } : {}),
-      }) || session;
-    }
-    if (!session) {
-      session = await getSessionForClient(sessionId);
-    }
-    if (!session) {
-      writeJson(res, 404, { error: 'Session not found' });
-      return;
-    }
-    writeJson(res, 200, { session: stripBoardDataFromSession(session) });
-    return;
-  }
-
-  if (pathname.startsWith('/api/sessions/') && req.method === 'POST') {
-    const parts = pathname.split('/').filter(Boolean);
-    const sessionId = parts[2];
-    const action = parts[3] || null;
-    if (parts.length === 4 && parts[0] === 'api' && parts[1] === 'sessions' && sessionId && action === 'messages') {
-      if (!requireSessionAccess(res, authSession, sessionId)) return;
-      let body;
-      try {
-        body = await readSessionMessagePayload(req, pathname);
-      } catch (err) {
-        writeJson(res, err.code === 'BODY_TOO_LARGE' ? 413 : 400, { error: err.code === 'BODY_TOO_LARGE' ? 'Request body too large' : 'Bad request' });
-        return;
-      }
-      let payload = body;
-      if (!payload || typeof payload !== 'object') {
-        writeJson(res, 400, { error: 'Invalid request body' });
-        return;
-      }
-      if (!payload?.text || typeof payload.text !== 'string') {
-        writeJson(res, 400, { error: 'text is required' });
-        return;
-      }
-      try {
-        const requestId = typeof payload?.requestId === 'string' ? payload.requestId.trim() : '';
-        const messageOptions = {
-          tool: authSession?.role === 'visitor' ? undefined : payload.tool || undefined,
-          thinking: authSession?.role === 'visitor' ? false : !!payload.thinking,
-          model: authSession?.role === 'visitor' ? undefined : payload.model || undefined,
-          effort: authSession?.role === 'visitor' ? undefined : payload.effort || undefined,
-        };
-        const outcome = requestId
-          ? await submitHttpMessage(sessionId, payload.text.trim(), payload.images || [], {
-              ...messageOptions,
-              requestId,
-            })
-          : await sendMessage(sessionId, payload.text.trim(), payload.images || [], messageOptions);
-      writeJson(res, outcome.duplicate ? 200 : 202, {
-          requestId: requestId || outcome.run?.requestId || null,
-          duplicate: outcome.duplicate,
-          queued: outcome.queued,
-          run: outcome.run,
-          session: stripBoardDataFromSession(outcome.session),
-        });
-      } catch (error) {
-        const statusCode = error?.code === 'SESSION_ARCHIVED' ? 409 : 400;
-        writeJson(res, statusCode, { error: error.message || 'Failed to submit message' });
-      }
-      return;
-    }
-
-    if (parts.length === 4 && parts[0] === 'api' && parts[1] === 'sessions' && sessionId && action === 'import-codex') {
-      if (authSession?.role === 'visitor') {
-        writeJson(res, 403, { error: 'Owner access required' });
-        return;
-      }
-      if (!requireSessionAccess(res, authSession, sessionId)) return;
-      const result = await importCodexSessionById(sessionId);
-      if (!result.ok) {
-        const statusCode = result.code === 'SESSION_NOT_FOUND'
-          ? 404
-          : (result.code === 'NO_CODEX_THREAD' ? 409 : 400);
-        writeJson(res, statusCode, { error: result.error || 'Unable to import Codex history' });
-        return;
-      }
-      const session = await getSessionForClient(sessionId);
-      broadcastOwners({ type: 'session_invalidated', sessionId });
-      broadcastOwners({ type: 'sessions_invalidated' });
-      writeJson(res, 200, {
-        result,
-        session: session ? stripBoardDataFromSession(session) : null,
-      });
-      return;
-    }
-
-    if (parts.length === 4 && parts[0] === 'api' && parts[1] === 'sessions' && sessionId && action === 'cancel') {
-      if (!requireSessionAccess(res, authSession, sessionId)) return;
-      const run = await cancelActiveRun(sessionId);
-      if (!run) {
-        const session = await getSessionForClient(sessionId);
-        if (session && session.activity?.run?.state !== 'running') {
-          writeJson(res, 200, { run: null, session });
-          return;
-        }
-        writeJson(res, 409, { error: 'No active run' });
-        return;
-      }
-      writeJson(res, 200, { run });
-      return;
-    }
-
-    if (parts.length === 4 && parts[0] === 'api' && parts[1] === 'sessions' && sessionId && action === 'compact') {
-      if (authSession?.role === 'visitor') {
-        writeJson(res, 403, { error: 'Owner access required' });
-        return;
-      }
-      if (!await compactSession(sessionId)) {
-        writeJson(res, 409, { error: 'Unable to compact session' });
-        return;
-      }
-      writeJson(res, 200, { ok: true, session: await getSessionForClient(sessionId) });
-      return;
-    }
-
-    if (parts.length === 4 && parts[0] === 'api' && parts[1] === 'sessions' && sessionId && action === 'drop-tools') {
-      if (authSession?.role === 'visitor') {
-        writeJson(res, 403, { error: 'Owner access required' });
-        return;
-      }
-      if (!await dropToolUse(sessionId)) {
-        writeJson(res, 409, { error: 'Unable to drop tool results' });
-        return;
-      }
-      writeJson(res, 200, { ok: true, session: await getSessionForClient(sessionId) });
-      return;
-    }
-
-    if (parts.length === 4 && parts[0] === 'api' && parts[1] === 'sessions' && sessionId && action === 'apply-template') {
-      if (authSession?.role === 'visitor') {
-        writeJson(res, 403, { error: 'Owner access required' });
-        return;
-      }
-      if (!requireSessionAccess(res, authSession, sessionId)) return;
-      let body;
-      try { body = await readBody(req, 10240); } catch {
-        writeJson(res, 400, { error: 'Bad request' });
-        return;
-      }
-      let payload;
-      try { payload = JSON.parse(body); } catch {
-        writeJson(res, 400, { error: 'Invalid request body' });
-        return;
-      }
-      const appId = typeof payload?.appId === 'string' ? payload.appId.trim() : '';
-      if (!appId) {
-        writeJson(res, 400, { error: 'appId is required' });
-        return;
-      }
-      const session = await getSessionForClient(sessionId);
-      if (!session) {
-        writeJson(res, 404, { error: 'Session not found' });
-        return;
-      }
-      if (session.activity?.run?.state === 'running') {
-        writeJson(res, 409, { error: 'Session is running' });
-        return;
-      }
-      if ((session.messageCount || 0) > 0) {
-        writeJson(res, 409, { error: 'Templates can only be applied before the first message' });
-        return;
-      }
-      const updated = await applyAppTemplateToSession(sessionId, appId);
-      if (!updated) {
-        writeJson(res, 409, { error: 'Unable to apply template' });
-        return;
-      }
-      writeJson(res, 200, { session: stripBoardDataFromSession(updated) });
-      return;
-    }
-
-    if (parts.length === 4 && parts[0] === 'api' && parts[1] === 'sessions' && sessionId && action === 'save-template') {
-      if (authSession?.role === 'visitor') {
-        writeJson(res, 403, { error: 'Owner access required' });
-        return;
-      }
-      if (!requireSessionAccess(res, authSession, sessionId)) return;
-      let body = '';
-      try { body = await readBody(req, 10240); } catch {
-        writeJson(res, 400, { error: 'Bad request' });
-        return;
-      }
-      let payload = {};
-      if (body) {
-        try { payload = JSON.parse(body); } catch {
-          writeJson(res, 400, { error: 'Invalid request body' });
-          return;
-        }
-      }
-      const session = await getSessionForClient(sessionId);
-      if (!session) {
-        writeJson(res, 404, { error: 'Session not found' });
-        return;
-      }
-      if (session.activity?.run?.state === 'running') {
-        writeJson(res, 409, { error: 'Session is running' });
-        return;
-      }
-      const app = await saveSessionAsTemplate(sessionId, typeof payload?.name === 'string' ? payload.name.trim() : '');
-      if (!app) {
-        writeJson(res, 409, { error: 'Unable to save template' });
-        return;
-      }
-      writeJson(res, 201, { app });
-      return;
-    }
-
-    if (parts.length === 4 && parts[0] === 'api' && parts[1] === 'sessions' && sessionId && action === 'fork') {
-      if (!requireSessionAccess(res, authSession, sessionId)) return;
-      const source = await getSessionForClient(sessionId);
-      if (!source) {
-        writeJson(res, 404, { error: 'Session not found' });
-        return;
-      }
-      if (source.visitorId) {
-        writeJson(res, 409, { error: 'Visitor sessions cannot be forked' });
-        return;
-      }
-      if (source.activity?.run?.state === 'running') {
-        writeJson(res, 409, { error: 'Session is running' });
-        return;
-      }
-      const session = await forkSession(sessionId);
-      if (!session) {
-        writeJson(res, 409, { error: 'Unable to fork session' });
-        return;
-      }
-      writeJson(res, 201, { session: stripBoardDataFromSession(session) });
-      return;
-    }
-  }
-
-  if (pathname.startsWith('/api/sessions/') && pathname.endsWith('/share') && req.method === 'POST') {
-    const parts = pathname.split('/').filter(Boolean);
-    const id = parts[2];
-    if (parts.length !== 4 || parts[0] !== 'api' || parts[1] !== 'sessions' || parts[3] !== 'share' || !id) {
-      writeJson(res, 400, { error: 'Invalid session share path' });
-      return;
-    }
-
-    const session = await getSessionForClient(id);
-    if (!session) {
-      writeJson(res, 404, { error: 'Session not found' });
-      return;
-    }
-
-    const snapshot = await createShareSnapshot(session, await getHistory(id));
-    writeJson(res, 201, {
-      share: {
-        id: snapshot.id,
-        createdAt: snapshot.createdAt,
-        url: `/share/${snapshot.id}`,
-      },
-    });
-    return;
-  }
-
-  if (pathname === '/api/sessions' && req.method === 'POST') {
-    let body;
-    try { body = await readBody(req, 10240); } catch (err) {
-      if (err.code === 'BODY_TOO_LARGE') {
-        res.writeHead(413, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Request body too large' }));
-        return;
-      }
-      throw err;
-    }
-    try {
-      const {
-        folder,
-        tool,
-        name,
-        appId,
-        appName,
-        userId,
-        userName,
-        sourceId,
-        sourceName,
-        group,
-        description,
-        systemPrompt,
-        completionTargets,
-        externalTriggerId,
-      } = JSON.parse(body);
-      if (!folder || !tool) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'folder and tool are required' }));
-        return;
-      }
-      const resolvedFolder = folder.startsWith('~')
-        ? join(homedir(), folder.slice(1))
-        : resolve(folder);
-      if (!await isDirectoryPath(resolvedFolder)) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Folder does not exist' }));
-        return;
-      }
-      const requestedUserId = typeof userId === 'string' ? userId.trim() : '';
-      const resolvedUser = requestedUserId ? await getUser(requestedUserId) : null;
-      if (requestedUserId && !resolvedUser) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'User not found' }));
-        return;
-      }
-      let resolvedApp = typeof appId === 'string' && appId.trim()
-        ? await getApp(appId.trim())
-        : null;
-      if (resolvedUser) {
-        const userAppId = resolvedApp?.id || resolvedUser.defaultAppId || resolvedUser.appIds?.[0] || '';
-        if (!resolvedUser.appIds.includes(userAppId)) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Selected app is not allowed for this user' }));
-          return;
-        }
-        resolvedApp = await getApp(userAppId);
-        if (!resolvedApp || !isTemplateAppScopeId(resolvedApp.id)) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'User sessions require a valid template app' }));
-          return;
-        }
-      }
-      let session = await createSession(resolvedFolder, tool, name || '', {
-        appId: resolvedApp?.id || (typeof appId === 'string' ? appId : ''),
-        appName: resolvedApp?.name || (typeof appName === 'string' ? appName : ''),
-        userId: resolvedUser?.id || '',
-        userName: resolvedUser?.name || (typeof userName === 'string' ? userName : ''),
-        sourceId: typeof sourceId === 'string' ? sourceId : '',
-        sourceName: typeof sourceName === 'string' ? sourceName : '',
-        group: group || '',
-        description: description || '',
-        systemPrompt: typeof systemPrompt === 'string' ? systemPrompt : '',
-        completionTargets: Array.isArray(completionTargets) ? completionTargets : [],
-        externalTriggerId: typeof externalTriggerId === 'string' ? externalTriggerId : '',
-      });
-
-      const requestedApp = resolvedApp || (
-        typeof appId === 'string' && appId.trim()
-          ? await getApp(appId.trim())
-          : null
-      );
-      if (requestedApp && isTemplateAppScopeId(requestedApp.id) && Number(session?.messageCount || 0) === 0) {
-        session = await applyAppTemplateToSession(session.id, requestedApp.id) || session;
-        if (requestedApp.welcomeMessage) {
-          await appendEvent(session.id, messageEvent('assistant', requestedApp.welcomeMessage));
-          session = await getSessionForClient(session.id) || session;
-        }
-      }
-
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ session: stripBoardDataFromSession(session) }));
-    } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid request body' }));
-    }
-    return;
-  }
-
-  if (pathname === '/api/runtime-selection' && req.method === 'POST') {
-    if (authSession?.role === 'visitor') {
-      writeJson(res, 403, { error: 'Owner access required' });
-      return;
-    }
-    let body;
-    try { body = await readBody(req, 4096); } catch (err) {
-      writeJson(res, err.code === 'BODY_TOO_LARGE' ? 413 : 400, { error: err.code === 'BODY_TOO_LARGE' ? 'Request body too large' : 'Bad request' });
-      return;
-    }
-    let payload;
-    try {
-      payload = JSON.parse(body);
-    } catch {
-      writeJson(res, 400, { error: 'Invalid request body' });
-      return;
-    }
-    try {
-      const selection = await saveUiRuntimeSelection(payload || {});
-      writeJson(res, 200, { selection });
-    } catch (error) {
-      writeJson(res, 400, { error: error.message || 'Failed to save runtime selection' });
-    }
-    return;
-  }
-
-  if (pathname.startsWith('/api/runs/') && req.method === 'GET') {
-    const parts = pathname.split('/').filter(Boolean);
-    const runId = parts[2];
-    if (parts.length !== 3 || parts[0] !== 'api' || parts[1] !== 'runs' || !runId) {
-      writeJson(res, 400, { error: 'Invalid run path' });
-      return;
-    }
-    const run = await getRunState(runId);
-    if (!run) {
-      writeJson(res, 404, { error: 'Run not found' });
-      return;
-    }
-    if (!requireSessionAccess(res, authSession, run.sessionId)) return;
-    writeJsonCached(req, res, { run });
-    return;
-  }
-
-  if (pathname.startsWith('/api/runs/') && req.method === 'POST') {
-    const parts = pathname.split('/').filter(Boolean);
-    const runId = parts[2];
-    const action = parts[3];
-    if (parts.length === 4 && parts[0] === 'api' && parts[1] === 'runs' && action === 'cancel' && runId) {
-      const run = await getRunState(runId);
-      if (!run) {
-        writeJson(res, 404, { error: 'Run not found' });
-        return;
-      }
-      if (!requireSessionAccess(res, authSession, run.sessionId)) return;
-      const updated = await cancelActiveRun(run.sessionId);
-      if (!updated) {
-        const refreshed = await getRunState(runId);
-        if (refreshed && refreshed.state !== 'running' && refreshed.state !== 'accepted') {
-          writeJson(res, 200, { run: refreshed });
-          return;
-        }
-        writeJson(res, 409, { error: 'No active run' });
-        return;
-      }
-      writeJson(res, 200, { run: updated });
-      return;
-    }
-  }
-
-  if (pathname === '/api/models' && req.method === 'GET') {
-    const toolId = parsedUrl.query ? parsedUrl.query.tool || '' : '';
-    const result = await getModelsForTool(toolId);
-    writeJsonCached(req, res, result);
-    return;
-  }
-
-  if (pathname === '/api/tools' && req.method === 'GET') {
-    const tools = await getAvailableToolsAsync();
-    writeJsonCached(req, res, { tools });
-    return;
-  }
-
-  if (pathname === '/api/tools' && req.method === 'POST') {
-    const authSession = getAuthSession(req);
-    if (authSession?.role !== 'owner') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Owner access required' }));
-      return;
-    }
-
-    let body;
-    try { body = await readBody(req, 65536); } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Bad request' }));
-      return;
-    }
-
-    try {
-      const { name, command, runtimeFamily, models, reasoning } = JSON.parse(body);
-      const tool = await saveSimpleToolAsync({ name, command, runtimeFamily, models, reasoning });
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ tool }));
-    } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message || 'Invalid request body' }));
-    }
-    return;
-  }
-
-  if (pathname === '/api/autocomplete' && req.method === 'GET') {
-    const query = parsedUrl.query.q || '';
-    const suggestions = [];
-    try {
-      const resolvedQuery = query.startsWith('~') ? join(homedir(), query.slice(1)) : query;
-      const parentDir = dirname(resolvedQuery);
-      const prefix = basename(resolvedQuery);
-      if (await isDirectoryPath(parentDir)) {
-        for (const entry of await readdir(parentDir)) {
-          if (!prefix.startsWith('.') && entry.startsWith('.')) continue;
-          const fullPath = join(parentDir, entry);
-          if (await isDirectoryPath(fullPath)) {
-            if (entry.toLowerCase().startsWith(prefix.toLowerCase())) {
-              suggestions.push(fullPath);
-            }
-          }
-        }
-      }
-    } catch {}
-    writeJsonCached(req, res, { suggestions: suggestions.slice(0, 20) });
-    return;
-  }
-
-  if (pathname === '/api/browse' && req.method === 'GET') {
-    const pathQuery = parsedUrl.query.path || '~';
-    try {
-      const resolvedPath = pathQuery === '~' || pathQuery === ''
-        ? homedir()
-        : pathQuery.startsWith('~')
-          ? join(homedir(), pathQuery.slice(1))
-          : resolve(pathQuery);
-      const children = [];
-      let parent = null;
-      if (await isDirectoryPath(resolvedPath)) {
-        const parentPath = dirname(resolvedPath);
-        parent = parentPath !== resolvedPath ? parentPath : null;
-        for (const entry of await readdir(resolvedPath)) {
-          if (entry.startsWith('.')) continue;
-          const fullPath = join(resolvedPath, entry);
-          try {
-            if (await isDirectoryPath(fullPath)) children.push({ name: entry, path: fullPath });
-          } catch {}
-        }
-        children.sort((a, b) => a.name.localeCompare(b.name));
-      }
-      writeJsonCached(req, res, { path: resolvedPath, parent, children });
-    } catch {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Failed to browse directory' }));
-    }
-    return;
-  }
-
-  // Serve uploaded media
-  if ((pathname.startsWith('/api/images/') || pathname.startsWith('/api/media/')) && req.method === 'GET') {
-    const prefix = pathname.startsWith('/api/media/') ? '/api/media/' : '/api/images/';
-    const filename = pathname.slice(prefix.length);
-    // Sanitize: only allow alphanumeric, dash, underscore, dot
-    if (!/^[a-zA-Z0-9_-]+\.[a-z0-9]+$/.test(filename)) {
-      res.writeHead(400, { 'Content-Type': 'text/plain' });
-      res.end('Invalid filename');
-      return;
-    }
-    const filepath = join(CHAT_IMAGES_DIR, filename);
-    if (!await pathExists(filepath)) {
-      res.writeHead(404, { 'Content-Type': 'text/plain' });
-      res.end('Not found');
-      return;
-    }
-    const ext = filename.split('.').pop()?.toLowerCase();
-    writeFileCached(req, res, uploadedMediaMimeTypes[ext] || 'application/octet-stream', await readFile(filepath), {
-      cacheControl: 'public, max-age=31536000, immutable',
-    });
-    return;
-  }
-
-  // Push notification API
-  if (pathname === '/api/push/vapid-public-key' && req.method === 'GET') {
-    writeJsonCached(req, res, { publicKey: await getPublicKey() });
-    return;
-  }
-
-  if (pathname === '/api/push/subscribe' && req.method === 'POST') {
-    let body;
-    try { body = await readBody(req, 4096); } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Bad request' }));
-      return;
-    }
-    try {
-      const sub = JSON.parse(body);
-      if (!sub.endpoint) throw new Error('Missing endpoint');
-      await addSubscription(sub);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
-    } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid subscription' }));
-    }
-    return;
-  }
-
-  // ---- App CRUD APIs (owner only) ----
-
-  if (pathname === '/api/apps' && req.method === 'GET') {
-    const authSession = getAuthSession(req);
-    if (authSession?.role !== 'owner') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Owner access required' }));
-      return;
-    }
-    writeJsonCached(req, res, { apps: await listApps() });
-    return;
-  }
-
-  if (pathname === '/api/apps' && req.method === 'POST') {
-    const authSession = getAuthSession(req);
-    if (authSession?.role !== 'owner') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Owner access required' }));
-      return;
-    }
-    let body;
-    try { body = await readBody(req, 10240); } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Bad request' }));
-      return;
-    }
-    try {
-      const { name, systemPrompt, welcomeMessage, skills, tool } = JSON.parse(body);
-      const app = await createApp({ name, systemPrompt, welcomeMessage, skills, tool });
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ app }));
-    } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid request body' }));
-    }
-    return;
-  }
-
-  if (pathname.startsWith('/api/apps/') && req.method === 'PATCH') {
-    const authSession = getAuthSession(req);
-    if (authSession?.role !== 'owner') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Owner access required' }));
-      return;
-    }
-    const id = pathname.split('/').pop();
-    if (isBuiltinAppId(id)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Built-in apps cannot be modified' }));
-      return;
-    }
-    let body;
-    try { body = await readBody(req, 10240); } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Bad request' }));
-      return;
-    }
-    try {
-      const updates = JSON.parse(body);
-      const updated = await updateApp(id, updates);
-      if (updated) {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ app: updated }));
-      } else {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'App not found' }));
-      }
-    } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid request body' }));
-    }
-    return;
-  }
-
-  if (pathname.startsWith('/api/apps/') && req.method === 'DELETE') {
-    const authSession = getAuthSession(req);
-    if (authSession?.role !== 'owner') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Owner access required' }));
-      return;
-    }
-    const id = pathname.split('/').pop();
-    if (isBuiltinAppId(id)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Built-in apps cannot be deleted' }));
-      return;
-    }
-    const ok = await deleteApp(id);
-    if (ok) {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
-    } else {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'App not found' }));
-    }
-    return;
-  }
-
-  // ---- User profile APIs (owner only) ----
-
-  if (pathname === '/api/users' && req.method === 'GET') {
-    const authSession = getAuthSession(req);
-    if (authSession?.role !== 'owner') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Owner access required' }));
-      return;
-    }
-    writeJsonCached(req, res, { users: await listUsers() });
-    return;
-  }
-
-  if (pathname === '/api/users' && req.method === 'POST') {
-    const authSession = getAuthSession(req);
-    if (authSession?.role !== 'owner') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Owner access required' }));
-      return;
-    }
-    let body;
-    try { body = await readBody(req, 16384); } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Bad request' }));
-      return;
-    }
-    try {
-      const payload = JSON.parse(body);
-      const apps = await resolveTemplateApps(payload.appIds);
-      if (apps.length === 0) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'At least one template app is required' }));
-        return;
-      }
-      const defaultAppId = typeof payload.defaultAppId === 'string' && payload.defaultAppId.trim()
-        ? payload.defaultAppId.trim()
-        : apps[0].id;
-      if (!apps.some((app) => app.id === defaultAppId)) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'defaultAppId must be one of the allowed apps' }));
-        return;
-      }
-      const folder = await normalizeSessionFolderInput(payload.folder);
-      if (!folder) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Folder does not exist' }));
-        return;
-      }
-      const user = await createUser({
-        name: typeof payload.name === 'string' ? payload.name : '',
-        appIds: apps.map((app) => app.id),
-        defaultAppId,
-      });
-      const session = payload.autoCreateSession === false
-        ? null
-        : await ensureUserSeedSession(user, {
-          folder,
-          tool: typeof payload.tool === 'string' ? payload.tool.trim() : '',
-        });
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ user, session: stripBoardDataFromSession(session) }));
-    } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid request body' }));
-    }
-    return;
-  }
-
-  if (pathname.startsWith('/api/users/') && req.method === 'PATCH') {
-    const authSession = getAuthSession(req);
-    if (authSession?.role !== 'owner') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Owner access required' }));
-      return;
-    }
-    const id = pathname.split('/').pop();
-    let body;
-    try { body = await readBody(req, 16384); } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Bad request' }));
-      return;
-    }
-    try {
-      const payload = JSON.parse(body);
-      const updates = {};
-      if (typeof payload.name === 'string') {
-        updates.name = payload.name;
-      }
-      if (Object.prototype.hasOwnProperty.call(payload, 'shareVisitorId')) {
-        updates.shareVisitorId = typeof payload.shareVisitorId === 'string'
-          ? payload.shareVisitorId.trim()
-          : '';
-      }
-      if (Object.prototype.hasOwnProperty.call(payload, 'appIds')) {
-        const apps = await resolveTemplateApps(payload.appIds);
-        if (apps.length === 0) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'At least one template app is required' }));
-          return;
-        }
-        updates.appIds = apps.map((app) => app.id);
-        if (typeof payload.defaultAppId === 'string' && payload.defaultAppId.trim()) {
-          if (!updates.appIds.includes(payload.defaultAppId.trim())) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'defaultAppId must be one of the allowed apps' }));
-            return;
-          }
-          updates.defaultAppId = payload.defaultAppId.trim();
-        }
-      } else if (typeof payload.defaultAppId === 'string' && payload.defaultAppId.trim()) {
-        updates.defaultAppId = payload.defaultAppId.trim();
-      }
-      const updated = await updateUser(id, updates);
-      if (updated) {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ user: updated }));
-      } else {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'User not found' }));
-      }
-    } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid request body' }));
-    }
-    return;
-  }
-
-  if (pathname.startsWith('/api/users/') && req.method === 'DELETE') {
-    const authSession = getAuthSession(req);
-    if (authSession?.role !== 'owner') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Owner access required' }));
-      return;
-    }
-    const id = pathname.split('/').pop();
-    const user = await getUser(id);
-    const ok = await deleteUser(id);
-    if (ok) {
-      if (user?.shareVisitorId) {
-        await deleteVisitor(user.shareVisitorId).catch(() => false);
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
-    } else {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'User not found' }));
-    }
-    return;
-  }
-
-  // ---- Visitor preset APIs (owner only) ----
-
-  if (pathname === '/api/visitors' && req.method === 'GET') {
-    const authSession = getAuthSession(req);
-    if (authSession?.role !== 'owner') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Owner access required' }));
-      return;
-    }
-    writeJsonCached(req, res, { visitors: await listVisitors() });
-    return;
-  }
-
-  if (pathname === '/api/visitors' && req.method === 'POST') {
-    const authSession = getAuthSession(req);
-    if (authSession?.role !== 'owner') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Owner access required' }));
-      return;
-    }
-    let body;
-    try { body = await readBody(req, 10240); } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Bad request' }));
-      return;
-    }
-    try {
-      const { name, appId } = JSON.parse(body);
-      const app = await getApp(appId);
-      if (!app || app.shareEnabled === false) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Shareable app is required' }));
-        return;
-      }
-      const visitor = await createVisitor({ name, appId: app.id });
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ visitor }));
-    } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid request body' }));
-    }
-    return;
-  }
-
-  if (pathname.startsWith('/api/visitors/') && req.method === 'PATCH') {
-    const authSession = getAuthSession(req);
-    if (authSession?.role !== 'owner') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Owner access required' }));
-      return;
-    }
-    const id = pathname.split('/').pop();
-    let body;
-    try { body = await readBody(req, 10240); } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Bad request' }));
-      return;
-    }
-    try {
-      const updates = JSON.parse(body);
-      if (updates.appId) {
-        const app = await getApp(updates.appId);
-        if (!app || app.shareEnabled === false) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Shareable app is required' }));
-          return;
-        }
-      }
-      const updated = await updateVisitor(id, updates);
-      if (updated) {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ visitor: updated }));
-      } else {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Visitor not found' }));
-      }
-    } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid request body' }));
-    }
-    return;
-  }
-
-  if (pathname.startsWith('/api/visitors/') && req.method === 'DELETE') {
-    const authSession = getAuthSession(req);
-    if (authSession?.role !== 'owner') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Owner access required' }));
-      return;
-    }
-    const id = pathname.split('/').pop();
-    const ok = await deleteVisitor(id);
-    if (ok) {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
-    } else {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Visitor not found' }));
-    }
+  if (await handleControlRoutes({
+    req,
+    res,
+    parsedUrl,
+    pathname,
+    authSession,
+    triggerId,
+    fileAssetRoute,
+    buildHeaders,
+    isDirectoryPath,
+    readSessionMessagePayload,
+    requireSessionAccess,
+    resolveRequestedSessionAttachments,
+    streamResponse,
+    writeFileCached,
+    writeJson,
+    writeJsonCached,
+  })) {
     return;
   }
 
@@ -2319,12 +1323,7 @@ export async function handleRequest(req, res) {
   // Main page (chat UI) — read from disk each time for hot-reload
   if (pathname === '/') {
     try {
-      // Use visitor cookie when explicitly in visitor mode, otherwise use owner cookie.
-      // This prevents visitor share links from hijacking the owner's session cookie.
-      const isVisitorMode = parsedUrl.query.visitor === '1';
-      const authSession = isVisitorMode
-        ? getVisitorAuthSession(req)
-        : getAuthSession(req);
+      const authSession = getAuthSession(req);
       const pageBootstrap = buildChatPageBootstrap(authSession);
       const [pageBuildInfo, chatPage, refreshedCookie] = await Promise.all([
         getPageBuildInfo(),

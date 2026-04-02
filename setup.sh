@@ -338,6 +338,9 @@ if [[ "$OS_TYPE" == "macos" ]]; then
         <string>$(which node)</string>
         <string>$SCRIPT_DIR/chat-server.mjs</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

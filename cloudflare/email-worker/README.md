@@ -20,13 +20,19 @@ Flow:
 2. forward the raw message to the local mailbox bridge webhook
 3. accept authenticated `POST /api/send-email` requests from RemoteLab completion targets
 4. send replies through Cloudflare `send_email`
+5. allow the primary mailbox sender and same-domain instance aliases such as `trial1@example.com`
 
 ## Required config
 
 Configured in `wrangler.example.jsonc` and then copied locally to `wrangler.jsonc`:
 
+- unrestricted `send_email` binding such as `{ "name": "EMAIL" }`
 - `MAILBOX_FROM`
 - `MAILBOX_BRIDGE_URL`
+
+Do not set `destination_address` or `allowed_destination_addresses` unless you intentionally want to restrict outbound recipients further. An unrestricted binding allows sending to any Email Routing destination address verified on this Cloudflare account; it does not bypass Cloudflare's verified-destination requirement.
+
+If RemoteLab also needs to reach arbitrary external recipients, configure a local outbound provider in `~/.config/remotelab/agent-mailbox/outbound.json` such as `resend_api` for a custom-domain sender or `apple_mail` for local fallback testing; Cloudflare's platform-level verified-destination rule itself cannot be disabled.
 
 Configured as secrets during deploy:
 

@@ -9,7 +9,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = dirname(__dirname);
 
 const realtimeSource = readFileSync(join(repoRoot, 'static/chat/realtime.js'), 'utf8');
-const sessionHttpSource = readFileSync(join(repoRoot, 'static/chat/session-http.js'), 'utf8');
+const sessionHttpSource = readFileSync(join(repoRoot, 'static/chat/session-http-helpers.js'), 'utf8') + '\n' + readFileSync(join(repoRoot, 'static/chat/session-http-list-state.js'), 'utf8') + '\n' + readFileSync(join(repoRoot, 'static/chat/session-http.js'), 'utf8');
 
 function sliceBetween(source, startToken, endToken) {
   const start = source.indexOf(startToken);
@@ -71,10 +71,23 @@ function createBaseContext() {
     encodeURIComponent,
     currentSessionId: null,
     hasAttachedSession: false,
+    archivedSessionCount: 0,
     sessions: [],
     visitorMode: false,
     getEffectiveSessionAppId(session) {
       return session?.appId || 'chat';
+    },
+    normalizeSessionReviewStamp(value) {
+      const trimmed = typeof value === 'string' ? value.trim() : '';
+      if (!trimmed) return '';
+      const time = new Date(trimmed).getTime();
+      return Number.isFinite(time) ? new Date(time).toISOString() : '';
+    },
+    getLocalSessionReviewedAt() {
+      return '';
+    },
+    getSessionReviewBaselineAt() {
+      return '';
     },
   };
   context.globalThis = context;
@@ -91,6 +104,12 @@ const applyAttachedSessionStateSnippet = sliceBetween(
   sessionHttpSource,
   'function applyAttachedSessionState',
   'async function fetchSessionState',
+);
+
+const sessionReviewSnippet = sliceBetween(
+  sessionHttpSource,
+  'const pendingSessionReviewSyncs = new Map();',
+  'function normalizeSessionRecord',
 );
 
 const dispatchActionSnippet = sliceBetween(
@@ -164,6 +183,7 @@ let attentionRefreshes = 0;
 let scheduledRefreshes = 0;
 let appliedSession = null;
 let requestPayload = null;
+const finalizedRequestIds = [];
 
 dispatchContext.currentSessionId = 'session-send';
 dispatchContext.createRequestId = () => 'req-test';
@@ -194,6 +214,10 @@ dispatchContext.renderSessionList = () => {
 };
 dispatchContext.applyAttachedSessionState = (id, session) => {
   appliedSession = { id, session };
+};
+dispatchContext.finalizeComposerPendingSend = (requestId) => {
+  finalizedRequestIds.push(requestId);
+  return true;
 };
 dispatchContext.refreshSidebarSession = async () => null;
 dispatchContext.savePendingMessage = () => {
@@ -233,9 +257,253 @@ assert.deepEqual(
 );
 assert.equal(refreshCalls, 2, 'accepted sends should retry the session refresh after a transient failure');
 assert.equal(scheduledRefreshes, 1, 'accepted sends should schedule exactly one async refresh retry');
+assert.deepEqual(finalizedRequestIds, ['req-test'], 'accepted sends should immediately finalize the pending composer request from the HTTP acknowledgment');
 assert.equal(savedPendingCalls, 0, 'frontend should not persist pending-send state');
 assert.equal(clearedPendingCalls, 0, 'frontend should not clear any pending-send cache because none exists');
 assert.equal(attentionRefreshes, 0, 'frontend should not synthesize unread or send-failure attention state');
+
+const detachedSendContext = createBaseContext();
+let detachedCurrentRefreshes = 0;
+let detachedSidebarRefreshes = 0;
+let detachedRequestPayload = null;
+
+detachedSendContext.currentSessionId = 'session-viewing';
+detachedSendContext.createRequestId = () => 'req-detached';
+detachedSendContext.fetchSessionsList = async () => [];
+detachedSendContext.refreshCurrentSession = async () => {
+  detachedCurrentRefreshes += 1;
+  return { ok: true };
+};
+detachedSendContext.refreshSidebarSession = async (sessionId) => {
+  detachedSidebarRefreshes += 1;
+  return { id: sessionId };
+};
+detachedSendContext.fetchJsonOrRedirect = async (url, options = {}) => {
+  detachedRequestPayload = { url, options };
+  return {
+    queued: true,
+    session: {
+      id: 'session-origin',
+      activity: createSessionActivity({ runState: 'running', queueState: 'queued', queueCount: 1 }),
+    },
+  };
+};
+detachedSendContext.upsertSession = (value) => value;
+detachedSendContext.renderSessionList = () => {};
+detachedSendContext.applyAttachedSessionState = () => {
+  throw new Error('send should not reattach a different session while the user is viewing another one');
+};
+detachedSendContext.finalizeComposerPendingSend = () => true;
+detachedSendContext.savePendingMessage = () => {};
+detachedSendContext.clearPendingMessage = () => {};
+detachedSendContext.refreshSessionAttentionUi = () => {};
+detachedSendContext.setTimeout = () => 1;
+
+vm.runInNewContext(dispatchActionSnippet, detachedSendContext, {
+  filename: 'chat-dispatch-action-runtime-detached.js',
+});
+
+const detachedSendAccepted = await detachedSendContext.dispatchAction({
+  action: 'send',
+  sessionId: 'session-origin',
+  text: 'send this from the original session',
+});
+assert.equal(detachedSendAccepted, true, 'session-bound sends should still succeed when the UI is attached elsewhere');
+assert.equal(detachedRequestPayload?.url, '/api/sessions/session-origin/messages', 'send should target the explicit origin session instead of the currently attached one');
+assert.equal(detachedCurrentRefreshes, 0, 'detached sends should not refresh the unrelated currently attached session');
+assert.equal(detachedSidebarRefreshes, 1, 'detached sends should refresh the origin session in the sidebar instead');
+
+const attachmentCompatContext = createBaseContext();
+let attachmentCompatPayload = null;
+
+attachmentCompatContext.currentSessionId = 'session-mobile-attachments';
+attachmentCompatContext.createRequestId = () => 'req-mobile-attachment';
+attachmentCompatContext.FormData = class MockFormData {
+  constructor() {
+    this.entries = [];
+  }
+
+  set(name, value) {
+    this.entries = this.entries.filter((entry) => entry.name !== name);
+    this.entries.push({ name, value, filename: null });
+  }
+
+  append(name, value, filename = null) {
+    this.entries.push({ name, value, filename });
+  }
+
+  getAll(name) {
+    return this.entries.filter((entry) => entry.name === name);
+  }
+};
+attachmentCompatContext.fetchSessionsList = async () => [];
+attachmentCompatContext.refreshCurrentSession = async () => ({ ok: true });
+attachmentCompatContext.refreshSidebarSession = async () => null;
+attachmentCompatContext.fetchJsonOrRedirect = async (url, options = {}) => {
+  attachmentCompatPayload = { url, options };
+  return {
+    queued: false,
+    session: {
+      id: 'session-mobile-attachments',
+      activity: createSessionActivity({ runState: 'running' }),
+    },
+  };
+};
+attachmentCompatContext.upsertSession = (value) => value;
+attachmentCompatContext.renderSessionList = () => {};
+attachmentCompatContext.applyAttachedSessionState = () => {};
+attachmentCompatContext.finalizeComposerPendingSend = () => true;
+attachmentCompatContext.savePendingMessage = () => {};
+attachmentCompatContext.clearPendingMessage = () => {};
+attachmentCompatContext.refreshSessionAttentionUi = () => {};
+attachmentCompatContext.setTimeout = () => 1;
+
+vm.runInNewContext(dispatchActionSnippet, attachmentCompatContext, {
+  filename: 'chat-dispatch-action-attachment-compat-runtime.js',
+});
+
+const mobileAttachmentAccepted = await attachmentCompatContext.dispatchAction({
+  action: 'send',
+  text: 'inspect this photo',
+  images: [{
+    file: {
+      name: 'mobile-photo.jpg',
+      type: 'image/jpeg',
+    },
+    originalName: 'mobile-photo.jpg',
+    mimeType: 'image/jpeg',
+  }],
+});
+assert.equal(mobileAttachmentAccepted, true, 'attachment sends should still succeed when the browser lacks File.arrayBuffer');
+assert.equal(attachmentCompatPayload?.url, '/api/sessions/session-mobile-attachments/messages', 'attachment sends should target the current session');
+assert.ok(
+  attachmentCompatPayload?.options?.body instanceof attachmentCompatContext.FormData,
+  'attachment sends should use multipart FormData whenever local files are present',
+);
+assert.deepEqual(
+  attachmentCompatPayload.options.body.getAll('attachments'),
+  [{
+    name: 'attachments',
+    value: {
+      name: 'mobile-photo.jpg',
+      type: 'image/jpeg',
+    },
+    filename: 'mobile-photo.jpg',
+  }],
+  'multipart attachment sends should append the original file object and filename',
+);
+
+const attachReuseContext = createBaseContext();
+let attachRefreshCalls = 0;
+let attachStateCalls = 0;
+let attachEventCalls = 0;
+let attachRequested = null;
+
+attachReuseContext.sessions = [
+  {
+    id: 'session-attach-existing',
+    activity: createSessionActivity({ runState: 'idle', queueState: 'idle', queueCount: 0 }),
+  },
+];
+attachReuseContext.getCurrentSession = () => attachReuseContext.sessions.find((session) => session.id === attachReuseContext.currentSessionId) || null;
+attachReuseContext.getSessionRunState = (session) => session?.activity?.run?.state || 'idle';
+attachReuseContext.fetchSessionEvents = async (sessionId, options = {}) => {
+  attachEventCalls += 1;
+  attachRequested = { sessionId, options };
+  return [];
+};
+attachReuseContext.fetchSessionState = async () => {
+  attachStateCalls += 1;
+  return null;
+};
+attachReuseContext.refreshCurrentSession = async () => {
+  attachRefreshCalls += 1;
+  return null;
+};
+
+vm.runInNewContext(dispatchActionSnippet, attachReuseContext, {
+  filename: 'chat-dispatch-action-attach-runtime.js',
+});
+
+const attachReused = await attachReuseContext.dispatchAction({ action: 'attach', sessionId: 'session-attach-existing' });
+assert.equal(attachReused, true, 'attach should succeed when the session is already available in local state');
+assert.equal(attachReuseContext.currentSessionId, 'session-attach-existing', 'attach should still update the current session id');
+assert.equal(attachReuseContext.hasAttachedSession, true, 'attach should still mark the UI as attached');
+assert.equal(attachEventCalls, 1, 'attach should fetch visible events for an already-known session');
+assert.equal(attachStateCalls, 0, 'attach should skip the redundant detail fetch when the sidebar metadata is already present');
+assert.equal(attachRefreshCalls, 0, 'attach should avoid the full refresh path when local metadata is already sufficient');
+assert.equal(attachRequested?.sessionId, 'session-attach-existing', 'attach should request events for the selected session');
+assert.equal(attachRequested?.options?.runState, 'idle', 'attach should carry the existing run state into the event refresh path');
+
+const attachQueuedContext = createBaseContext();
+let queuedAttachStateCalls = 0;
+let queuedAttachEventCalls = 0;
+let queuedAttachRefreshCalls = 0;
+
+attachQueuedContext.sessions = [
+  {
+    id: 'session-attach-queued',
+    activity: createSessionActivity({ runState: 'running', queueState: 'queued', queueCount: 2 }),
+  },
+];
+attachQueuedContext.getCurrentSession = () => attachQueuedContext.sessions.find((session) => session.id === attachQueuedContext.currentSessionId) || null;
+attachQueuedContext.getSessionRunState = (session) => session?.activity?.run?.state || 'idle';
+attachQueuedContext.fetchSessionEvents = async () => {
+  queuedAttachEventCalls += 1;
+  return [];
+};
+attachQueuedContext.fetchSessionState = async () => {
+  queuedAttachStateCalls += 1;
+  return {
+    id: 'session-attach-queued',
+    queuedMessages: [{ text: 'queued follow-up' }],
+  };
+};
+attachQueuedContext.refreshCurrentSession = async () => {
+  queuedAttachRefreshCalls += 1;
+  return null;
+};
+
+vm.runInNewContext(dispatchActionSnippet, attachQueuedContext, {
+  filename: 'chat-dispatch-action-attach-queued-runtime.js',
+});
+
+const attachQueued = await attachQueuedContext.dispatchAction({ action: 'attach', sessionId: 'session-attach-queued' });
+assert.equal(attachQueued, true, 'attach should succeed for queued sessions');
+assert.equal(queuedAttachEventCalls, 1, 'attach should still fetch events for queued sessions');
+assert.equal(queuedAttachStateCalls, 1, 'attach should fetch detail only when queued follow-up bodies are actually needed');
+assert.equal(queuedAttachRefreshCalls, 0, 'queued attach should still avoid the older full refresh path');
+
+const reviewContext = createBaseContext();
+let reviewRenderCalls = 0;
+
+reviewContext.renderSessionList = () => {
+  reviewRenderCalls += 1;
+};
+reviewContext.setLocalSessionReviewedAt = (_sessionId, stamp) => stamp;
+
+vm.runInNewContext(sessionReviewSnippet, reviewContext, {
+  filename: 'chat-session-review-runtime.js',
+});
+
+const numericTimestamp = 1767225600000;
+const reviewSession = {
+  id: 'session-reviewed',
+  lastEventAt: numericTimestamp,
+  updatedAt: '2026-01-01T00:00:00.000Z',
+};
+const reviewedSession = await reviewContext.markSessionReviewed(reviewSession, { sync: false, render: true });
+assert.equal(
+  reviewSession.localReviewedAt,
+  new Date(numericTimestamp).toISOString(),
+  'marking a session reviewed should accept numeric event timestamps from the backend',
+);
+assert.equal(
+  reviewedSession.localReviewedAt,
+  new Date(numericTimestamp).toISOString(),
+  'markSessionReviewed should keep the normalized local review timestamp on the session record',
+);
+assert.equal(reviewRenderCalls, 1, 'markSessionReviewed should rerender the session list after storing a numeric review stamp');
 
 const archiveContext = createBaseContext();
 let archiveFilterRefreshes = 0;

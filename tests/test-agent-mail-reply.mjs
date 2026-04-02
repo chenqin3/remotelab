@@ -21,6 +21,7 @@ const {
   approveMessage,
   saveOutboundConfig,
 } = await import(pathToFileURL(join(repoRoot, 'lib', 'agent-mailbox.mjs')).href);
+const { sendOutboundEmail } = await import(pathToFileURL(join(repoRoot, 'lib', 'agent-mail-outbound.mjs')).href);
 const { createSession } = await import(pathToFileURL(join(repoRoot, 'chat', 'session-manager.mjs')).href);
 const { appendEvent } = await import(pathToFileURL(join(repoRoot, 'chat', 'history.mjs')).href);
 const { messageEvent } = await import(pathToFileURL(join(repoRoot, 'chat', 'normalizer.mjs')).href);
@@ -206,6 +207,108 @@ try {
   assert.equal(updatedCloudflare?.automation?.runId, cloudflareRun.id);
   assert.equal(updatedCloudflare?.automation?.delivery?.provider, 'cloudflare_worker');
 
+  saveOutboundConfig(mailboxRoot, {
+    provider: 'resend_api',
+    apiBaseUrl: 'https://api.resend.test',
+    from: 'rowan@example.com',
+    apiKey: 'resend-api-secret',
+  });
+
+  const ingestedResend = ingestRawMessage(
+    [
+      'From: owner@example.com',
+      'To: rowan@example.com',
+      'Subject: hello from resend api!',
+      'Date: Tue, 10 Mar 2026 03:02:00 +0800',
+      'Message-ID: <mail-resend-test@example.com>',
+      'References: <root-resend@example.com>',
+      'Content-Type: text/plain; charset=UTF-8',
+      '',
+      'please test the Resend sender!',
+    ].join('\n'),
+    'resend-api-test.eml',
+    mailboxRoot,
+    { text: 'please test the Resend sender!' },
+  );
+
+  const approvedResend = approveMessage(ingestedResend.id, mailboxRoot, 'tester');
+  const resendRequestId = `mailbox_reply_${approvedResend.id}`;
+  const resendSession = await createSession(workspace, 'codex', 'Resend API reply test', {
+    completionTargets: [{
+      type: 'email',
+      requestId: resendRequestId,
+      to: 'owner@example.com',
+      subject: 'Re: hello from resend api!',
+      inReplyTo: '<mail-resend-test@example.com>',
+      references: '<root-resend@example.com> <mail-resend-test@example.com>',
+      mailboxRoot,
+      mailboxItemId: approvedResend.id,
+    }],
+  });
+  const resendRun = await createRun({
+    status: {
+      sessionId: resendSession.id,
+      requestId: resendRequestId,
+      state: 'completed',
+      tool: 'codex',
+    },
+    manifest: {
+      sessionId: resendSession.id,
+      requestId: resendRequestId,
+      folder: workspace,
+      tool: 'codex',
+      prompt: 'reply to the email via Resend API',
+      options: {},
+    },
+  });
+
+  await appendEvent(resendSession.id, messageEvent('assistant', 'Received — Resend API test successful.', undefined, {
+    runId: resendRun.id,
+    requestId: resendRequestId,
+  }));
+
+  const resendRequests = [];
+  const resendDeliveries = await dispatchSessionEmailCompletionTargets(resendSession, resendRun, {
+    fetchImpl: async (url, init) => {
+      resendRequests.push({ url, init });
+      return new Response(JSON.stringify({ id: 're_123' }), {
+        status: 202,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+  });
+  assert.equal(resendDeliveries.length, 1);
+  assert.equal(resendDeliveries[0].state, 'sent');
+  assert.equal(resendDeliveries[0].delivery?.provider, 'resend_api');
+  assert.equal(resendDeliveries[0].delivery?.responseId, 're_123');
+  assert.equal(resendRequests.length, 1);
+  assert.equal(resendRequests[0].url, 'https://api.resend.test/emails');
+  assert.equal(resendRequests[0].init.method, 'POST');
+  assert.equal(resendRequests[0].init.headers.Authorization, 'Bearer resend-api-secret');
+  assert.deepEqual(JSON.parse(resendRequests[0].init.body), {
+    from: 'rowan@example.com',
+    to: 'owner@example.com',
+    subject: 'Re: hello from resend api!',
+    text: 'Received — Resend API test successful.',
+    headers: {
+      'In-Reply-To': '<mail-resend-test@example.com>',
+      References: '<root-resend@example.com> <mail-resend-test@example.com>',
+    },
+  });
+
+  const updatedResend = findQueueItem(approvedResend.id, mailboxRoot)?.item;
+  assert.equal(updatedResend?.status, 'reply_sent');
+  assert.equal(updatedResend?.automation?.status, 'reply_sent');
+  assert.equal(updatedResend?.automation?.runId, resendRun.id);
+  assert.equal(updatedResend?.automation?.delivery?.provider, 'resend_api');
+
+  saveOutboundConfig(mailboxRoot, {
+    provider: 'cloudflare_worker',
+    workerBaseUrl: `http://127.0.0.1:${port}`,
+    from: 'rowan@example.com',
+    workerToken: 'cloudflare-worker-secret',
+  });
+
   const ingestedBlankSubject = ingestRawMessage(
     [
       'From: owner@example.com',
@@ -350,6 +453,247 @@ try {
   assert.equal(updatedTodoTail?.automation?.status, 'reply_sent');
   assert.equal(updatedTodoTail?.automation?.runId, todoTailRun.id);
   assert.equal(updatedTodoTail?.automation?.delivery?.provider, 'cloudflare_worker');
+
+  const ingestedRetry = ingestRawMessage(
+    [
+      'From: owner@example.com',
+      'To: rowan@example.com',
+      'Subject: clear retry error state',
+      'Date: Tue, 10 Mar 2026 03:15:00 +0800',
+      'Message-ID: <mail-cloudflare-retry-clear@example.com>',
+      'Content-Type: text/plain; charset=UTF-8',
+      '',
+      'please verify that a later success clears the prior failure state.',
+    ].join('\n'),
+    'cloudflare-worker-retry-clear.eml',
+    mailboxRoot,
+    { text: 'please verify that a later success clears the prior failure state.' },
+  );
+
+  const approvedRetry = approveMessage(ingestedRetry.id, mailboxRoot, 'tester');
+  const retryRequestId = `mailbox_reply_${approvedRetry.id}`;
+  const retrySession = await createSession(workspace, 'codex', 'Cloudflare retry clear test', {
+    completionTargets: [{
+      type: 'email',
+      requestId: retryRequestId,
+      to: 'owner@example.com',
+      subject: 'Re: clear retry error state',
+      inReplyTo: '<mail-cloudflare-retry-clear@example.com>',
+      references: '<mail-cloudflare-retry-clear@example.com>',
+      mailboxRoot,
+      mailboxItemId: approvedRetry.id,
+    }],
+  });
+  const retryRun = await createRun({
+    status: {
+      sessionId: retrySession.id,
+      requestId: retryRequestId,
+      state: 'completed',
+      tool: 'codex',
+    },
+    manifest: {
+      sessionId: retrySession.id,
+      requestId: retryRequestId,
+      folder: workspace,
+      tool: 'codex',
+      prompt: 'reply to the email, fail once, then succeed',
+      options: {},
+    },
+  });
+
+  await appendEvent(retrySession.id, messageEvent('assistant', 'Retry-success reply body.', undefined, {
+    runId: retryRun.id,
+    requestId: retryRequestId,
+  }));
+
+  const retryCurlRequests = [];
+  const forcedFailureDeliveries = await dispatchSessionEmailCompletionTargets(retrySession, retryRun, {
+    fetchImpl: async () => {
+      const error = new TypeError('fetch failed');
+      error.cause = { code: 'UND_ERR_CONNECT_TIMEOUT' };
+      throw error;
+    },
+    sendCloudflareWorkerViaCurlImpl: async (request, prepared) => {
+      retryCurlRequests.push({ request, prepared });
+      return {
+        provider: prepared.provider,
+        authMode: 'bearer_token',
+        statusCode: 202,
+        response: { id: 'msg_retry_123', message: 'queued' },
+        summary: { id: 'msg_retry_123', message: 'queued' },
+      };
+    },
+  });
+  assert.equal(forcedFailureDeliveries.length, 1);
+  assert.equal(forcedFailureDeliveries[0].state, 'sent');
+  assert.equal(retryCurlRequests.length, 1);
+
+  const updatedRetryItem = findQueueItem(approvedRetry.id, mailboxRoot)?.item;
+  assert.equal(updatedRetryItem?.status, 'reply_sent');
+  assert.equal(updatedRetryItem?.automation?.status, 'reply_sent');
+  assert.equal(updatedRetryItem?.automation?.lastError, null);
+  assert.equal(updatedRetryItem?.automation?.delivery?.provider, 'cloudflare_worker');
+
+  saveOutboundConfig(mailboxRoot, {
+    provider: 'cloudflare_worker',
+    workerBaseUrl: `http://127.0.0.1:${port}`,
+    from: 'rowan@example.com',
+    workerToken: 'cloudflare-worker-secret',
+    fallback: {
+      provider: 'apple_mail',
+      account: 'Google',
+    },
+  });
+
+  const ingestedFallback = ingestRawMessage(
+    [
+      'From: owner@example.com',
+      'To: rowan@example.com',
+      'Subject: hello from fallback routing!',
+      'Date: Tue, 10 Mar 2026 05:00:00 +0800',
+      'Message-ID: <mail-fallback-test@example.com>',
+      'Content-Type: text/plain; charset=UTF-8',
+      '',
+      'please test fallback routing for non-verified recipients!',
+    ].join('\n'),
+    'fallback-routing-test.eml',
+    mailboxRoot,
+    { text: 'please test fallback routing for non-verified recipients!' },
+  );
+
+  const approvedFallback = approveMessage(ingestedFallback.id, mailboxRoot, 'tester');
+  const fallbackRequestId = `mailbox_reply_${approvedFallback.id}`;
+  const fallbackSession = await createSession(workspace, 'codex', 'Fallback outbound reply test', {
+    completionTargets: [{
+      type: 'email',
+      requestId: fallbackRequestId,
+      to: 'outside@example.net',
+      subject: 'Re: hello from fallback routing!',
+      mailboxRoot,
+      mailboxItemId: approvedFallback.id,
+    }],
+  });
+  const fallbackRun = await createRun({
+    status: {
+      sessionId: fallbackSession.id,
+      requestId: fallbackRequestId,
+      state: 'completed',
+      tool: 'codex',
+    },
+    manifest: {
+      sessionId: fallbackSession.id,
+      requestId: fallbackRequestId,
+      folder: workspace,
+      tool: 'codex',
+      prompt: 'reply using cloudflare first, then fallback if needed',
+      options: {},
+    },
+  });
+
+  await appendEvent(fallbackSession.id, messageEvent('assistant', 'Fallback reply body.', undefined, {
+    runId: fallbackRun.id,
+    requestId: fallbackRequestId,
+  }));
+
+  const fallbackAppleMailMessages = [];
+  const fallbackDeliveries = await dispatchSessionEmailCompletionTargets(fallbackSession, fallbackRun, {
+    fetchImpl: async () => ({
+      status: 502,
+      text: async () => JSON.stringify({
+        error: 'Failed to send email',
+        details: {
+          message: 'destination address is not a verified address',
+        },
+      }),
+    }),
+    sendAppleMailMessageImpl: async (message) => {
+      fallbackAppleMailMessages.push(message);
+      return {
+        sender: 'Google <owner@example.com>',
+      };
+    },
+  });
+  assert.equal(fallbackDeliveries.length, 1);
+  assert.equal(fallbackDeliveries[0].state, 'sent');
+  assert.equal(fallbackDeliveries[0].delivery?.provider, 'apple_mail');
+  assert.equal(fallbackDeliveries[0].delivery?.requestedProvider, 'cloudflare_worker');
+  assert.equal(fallbackDeliveries[0].delivery?.fallbackFromProvider, 'cloudflare_worker');
+  assert.equal(fallbackDeliveries[0].delivery?.fallbackReason, 'cloudflare_verified_destination_only');
+  assert.equal(fallbackAppleMailMessages.length, 1);
+  assert.deepEqual(fallbackAppleMailMessages[0], {
+    provider: 'apple_mail',
+    account: 'Google',
+    from: '',
+    to: ['outside@example.net'],
+    subject: 'Re: hello from fallback routing!',
+    text: 'Fallback reply body.',
+  });
+
+  const updatedFallbackItem = findQueueItem(approvedFallback.id, mailboxRoot)?.item;
+  assert.equal(updatedFallbackItem?.status, 'reply_sent');
+  assert.equal(updatedFallbackItem?.automation?.status, 'reply_sent');
+  assert.equal(updatedFallbackItem?.automation?.delivery?.provider, 'apple_mail');
+  assert.equal(updatedFallbackItem?.automation?.delivery?.requestedProvider, 'cloudflare_worker');
+  assert.equal(updatedFallbackItem?.automation?.delivery?.fallbackFromProvider, 'cloudflare_worker');
+  assert.equal(updatedFallbackItem?.automation?.delivery?.fallbackReason, 'cloudflare_verified_destination_only');
+
+  const requestedRecipientIndex = requests.length;
+  const requestedRecipientResult = await sendOutboundEmail({
+    to: 'recipient@outside.test',
+    from: 'rowan@example.com',
+    subject: 'Direct external recipient test',
+    text: 'Cloudflare outbound client should preserve the requested recipient.',
+  }, {
+    provider: 'cloudflare_worker',
+    workerBaseUrl: `http://127.0.0.1:${port}`,
+    workerToken: 'cloudflare-worker-secret',
+  });
+  assert.equal(requestedRecipientResult.statusCode, 200);
+  assert.equal(requests.length, requestedRecipientIndex + 1);
+  assert.deepEqual(JSON.parse(requests[requestedRecipientIndex].body), {
+    to: ['recipient@outside.test'],
+    from: 'rowan@example.com',
+    subject: 'Direct external recipient test',
+    text: 'Cloudflare outbound client should preserve the requested recipient.',
+    inReplyTo: '',
+    references: '',
+  });
+
+  const curlRequests = [];
+  const curlTransportResult = await sendOutboundEmail({
+    to: 'owner@example.com',
+    from: 'rowan@example.com',
+    subject: 'Proxy-aware Cloudflare worker send',
+    text: 'Curl transport success.',
+  }, {
+    provider: 'cloudflare_worker',
+    workerBaseUrl: `http://127.0.0.1:${port}`,
+    workerToken: 'cloudflare-worker-secret',
+  }, {
+    forceCurlTransport: true,
+    sendCloudflareWorkerViaCurlImpl: async (request, prepared) => {
+      curlRequests.push({ request, prepared });
+      return {
+        provider: prepared.provider,
+        authMode: 'bearer_token',
+        statusCode: 202,
+        response: { id: 'msg_curl_123', message: 'queued' },
+        summary: { id: 'msg_curl_123', message: 'queued' },
+      };
+    },
+  });
+  assert.equal(curlTransportResult.statusCode, 202);
+  assert.equal(curlTransportResult.provider, 'cloudflare_worker');
+  assert.equal(curlRequests.length, 1);
+  assert.equal(curlRequests[0].request.url, `http://127.0.0.1:${port}/api/send-email`);
+  assert.deepEqual(JSON.parse(curlRequests[0].request.body), {
+    to: ['owner@example.com'],
+    from: 'rowan@example.com',
+    subject: 'Proxy-aware Cloudflare worker send',
+    text: 'Curl transport success.',
+    inReplyTo: '',
+    references: '',
+  });
 } finally {
   server.close();
   rmSync(tempHome, { recursive: true, force: true });

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { appendFile, mkdir, readFile, rename, writeFile } from 'fs/promises';
+import { readFileSync, rmSync } from 'fs';
+import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'fs/promises';
 import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { setTimeout as delay } from 'timers/promises';
@@ -8,14 +9,20 @@ import { pathToFileURL } from 'url';
 import * as Lark from '@larksuiteoapi/node-sdk';
 
 import { AUTH_FILE, CHAT_PORT } from '../lib/config.mjs';
+import {
+  normalizeExternalRuntimeSelectionMode,
+  resolveExternalRuntimeSelection,
+} from '../lib/external-runtime-selection.mjs';
 import { selectAssistantReplyEvent, stripHiddenBlocks } from '../lib/reply-selection.mjs';
+import { loadUiRuntimeSelection } from '../lib/runtime-selection.mjs';
 
 const DEFAULT_CONFIG_PATH = join(homedir(), '.config', 'remotelab', 'feishu-connector', 'config.json');
 const DEFAULT_ALLOWED_SENDERS_FILENAME = 'allowed-senders.json';
 const DEFAULT_ACCESS_STATE_FILENAME = 'access-state.json';
 const DEFAULT_CHAT_BASE_URL = `http://127.0.0.1:${CHAT_PORT}`;
 const DEFAULT_SESSION_TOOL = 'codex';
-const DEFAULT_SESSION_SYSTEM_PROMPT = [
+const DEFAULT_RUNTIME_SELECTION_MODE = 'ui';
+const LEGACY_DEFAULT_SESSION_SYSTEM_PROMPT = [
   'You are replying as a Feishu bot powered by RemoteLab on the user\'s own machine.',
   'For each assistant turn, output exactly the plain-text message to send back to Feishu.',
   'Keep replies concise, helpful, and natural.',
@@ -26,10 +33,18 @@ const DEFAULT_SESSION_SYSTEM_PROMPT = [
   'If you are unsure whether to reply, choose silence and output an empty string. An empty string means no Feishu message should be sent.',
   'Do not mention hidden connector, session, or run internals unless the user explicitly asks.',
 ].join('\n');
+const DEFAULT_SESSION_SYSTEM_PROMPT = [
+  'You are interacting through a Feishu or Lark bot on the user\'s own machine.',
+  'Keep connector-specific overrides minimal and only describe constraints not already owned by RemoteLab backend prompt logic.',
+].join('\n');
 const RUN_POLL_INTERVAL_MS = 1500;
 const RUN_POLL_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_FEISHU_TEXT_LENGTH = 5000;
 const MAX_INBOUND_LOG_PREVIEW_LENGTH = 240;
+const DEFAULT_PROCESSING_REACTION_EMOJI_TYPE = 'THINKING';
+const CONNECTOR_PID_FILENAME = 'connector.pid';
+const FEISHU_EMOJI_ALIAS_PATTERN = /\[(?:[\u3400-\u9FFF]{1,4})\]/gu;
+const UNICODE_EMOJI_PATTERN = /(?:\p{Regional_Indicator}{2}|[#*0-9]\uFE0F?\u20E3|(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0E|\uFE0F)?(?:\u200D(?:\p{Extended_Pictographic}|\p{Emoji_Presentation})(?:\uFE0E|\uFE0F)?)*)/gu;
 const REMOTELAB_SESSION_APP_ID = 'feishu';
 const APPROVE_CURRENT_CHAT_COMMANDS = new Set([
   '授权本群',
@@ -110,11 +125,18 @@ Config shape:
     "loggerLevel": "info",
     "chatBaseUrl": "${DEFAULT_CHAT_BASE_URL}",
     "sessionFolder": "${homedir()}",
+    "runtimeSelectionMode": "${DEFAULT_RUNTIME_SELECTION_MODE}",
     "sessionTool": "${DEFAULT_SESSION_TOOL}",
     "model": "",
     "effort": "",
     "thinking": false,
     "systemPrompt": "${DEFAULT_SESSION_SYSTEM_PROMPT.replace(/"/g, '\\"')}",
+    "processingReaction": {
+      "enabled": false,
+      "emojiType": "${DEFAULT_PROCESSING_REACTION_EMOJI_TYPE}",
+      "removeOnCompletion": false
+    },
+    "silentConfirmationText": "",
     "intakePolicy": {
       "mode": "allow_all",
       "accessStatePath": "~/.config/remotelab/feishu-connector/${DEFAULT_ACCESS_STATE_FILENAME}",
@@ -320,9 +342,46 @@ function normalizeBoolean(value, fallback = false) {
   return fallback;
 }
 
+function normalizeReactionEmojiType(value, fallback = DEFAULT_PROCESSING_REACTION_EMOJI_TYPE) {
+  const normalized = trimString(value).replace(/[^A-Za-z0-9_]/g, '').toUpperCase();
+  return normalized || fallback;
+}
+
+function normalizeProcessingReactionConfig(value) {
+  if (value === true) {
+    return {
+      enabled: true,
+      emojiType: DEFAULT_PROCESSING_REACTION_EMOJI_TYPE,
+      removeOnCompletion: false,
+    };
+  }
+  if (value === false) {
+    return {
+      enabled: false,
+      emojiType: DEFAULT_PROCESSING_REACTION_EMOJI_TYPE,
+      removeOnCompletion: false,
+    };
+  }
+  if (typeof value === 'string') {
+    return {
+      enabled: true,
+      emojiType: normalizeReactionEmojiType(value),
+      removeOnCompletion: false,
+    };
+  }
+  return {
+    enabled: normalizeBoolean(value?.enabled, false),
+    emojiType: normalizeReactionEmojiType(value?.emojiType),
+    removeOnCompletion: normalizeBoolean(value?.removeOnCompletion, false),
+  };
+}
+
 function normalizeSystemPrompt(value) {
   const normalized = trimString(value);
-  return normalized || DEFAULT_SESSION_SYSTEM_PROMPT;
+  if (!normalized || normalized === DEFAULT_SESSION_SYSTEM_PROMPT || normalized === LEGACY_DEFAULT_SESSION_SYSTEM_PROMPT) {
+    return '';
+  }
+  return normalized;
 }
 
 async function loadConfig(pathname) {
@@ -348,12 +407,79 @@ async function loadConfig(pathname) {
     storeRawEvents: parsed?.storeRawEvents === true,
     chatBaseUrl: normalizeBaseUrl(parsed?.chatBaseUrl || DEFAULT_CHAT_BASE_URL),
     sessionFolder: trimString(parsed?.sessionFolder) || homedir(),
+    runtimeSelectionMode: normalizeExternalRuntimeSelectionMode(parsed?.runtimeSelectionMode, DEFAULT_RUNTIME_SELECTION_MODE),
     sessionTool: trimString(parsed?.sessionTool) || DEFAULT_SESSION_TOOL,
     model: trimString(parsed?.model),
     effort: trimString(parsed?.effort),
     thinking: normalizeBoolean(parsed?.thinking, false),
     systemPrompt: normalizeSystemPrompt(parsed?.systemPrompt),
+    processingReaction: normalizeProcessingReactionConfig(parsed?.processingReaction),
+    silentConfirmationText: normalizeReplyText(parsed?.silentConfirmationText),
   };
+}
+
+function parsePid(value) {
+  const parsed = Number.parseInt(String(value || '').trim(), 10);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    return 0;
+  }
+  return parsed;
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function claimConnectorPidLock(storageDir, processId = process.pid) {
+  const pidPath = join(storageDir, CONNECTOR_PID_FILENAME);
+  const pidValue = `${processId}\n`;
+  await mkdir(storageDir, { recursive: true });
+  try {
+    await writeFile(pidPath, pidValue, { flag: 'wx' });
+  } catch (error) {
+    if (error?.code !== 'EEXIST') {
+      throw error;
+    }
+    const existingPid = parsePid(await readFile(pidPath, 'utf8').catch(() => ''));
+    if (existingPid && existingPid !== processId && isProcessAlive(existingPid)) {
+      throw new Error(`Feishu connector already running (pid ${existingPid})`);
+    }
+    await rm(pidPath, { force: true });
+    await writeFile(pidPath, pidValue, { flag: 'wx' });
+  }
+  return { pidPath, processId };
+}
+
+function releaseConnectorPidLock(lock) {
+  const pidPath = trimString(lock?.pidPath);
+  if (!pidPath) {
+    return;
+  }
+  const processId = parsePid(lock?.processId);
+  if (!processId) {
+    return;
+  }
+  const currentPid = parsePid((() => {
+    try {
+      return readFileSync(pidPath, 'utf8');
+    } catch {
+      return '';
+    }
+  })());
+  if (currentPid !== processId) {
+    return;
+  }
+  try {
+    rmSync(pidPath, { force: true });
+  } catch {}
 }
 
 function parseTextPreview(rawContent) {
@@ -909,11 +1035,8 @@ function buildSessionName(summary) {
 }
 
 function buildSessionDescription(summary) {
-  const parts = ['Inbound Feishu conversation'];
-  if (summary.chatType) parts.push(`type=${summary.chatType}`);
-  if (summary.chatId) parts.push(`chat=${summary.chatId}`);
-  if (summary.sender?.openId) parts.push(`sender=${summary.sender.openId}`);
-  return parts.join(' | ');
+  const chatType = trimString(summary?.chatType);
+  return chatType ? `Inbound Feishu ${chatType} chat` : 'Inbound Feishu chat';
 }
 
 function mentionDisplayName(mention) {
@@ -934,52 +1057,55 @@ function renderMentionPreview(text, mentions) {
   return rendered;
 }
 
-function buildMentionPrompt(summary, rawMessage) {
-  const mentions = Array.isArray(summary?.mentions) ? summary.mentions : [];
-  if (!mentions.length) return [];
-  return [
-    '',
-    'Original mention-token message:',
-    rawMessage || '[non-text or empty message]',
-    '',
-    'Mention map:',
-    ...mentions.map((mention) => {
-      const details = [
-        `${trimString(mention?.key) || '(unknown token)'} => @${mentionDisplayName(mention)}`,
-        trimString(mention?.openId) ? `open_id=${trimString(mention.openId)}` : '',
-        trimString(mention?.userId) ? `user_id=${trimString(mention.userId)}` : '',
-        trimString(mention?.unionId) ? `union_id=${trimString(mention.unionId)}` : '',
-      ].filter(Boolean);
-      return `- ${details.join(' | ')}`;
-    }),
-    '',
-    'If you want to mention someone in your reply, include their exact mention token (for example @_user_1). The connector will convert it into a real Feishu @ mention.',
-  ];
-}
-
 function buildRemoteLabMessage(summary) {
   const rawMessage = trimString(summary.textPreview);
   const renderedMessage = renderMentionPreview(rawMessage, summary.mentions);
-  const hasMentions = Array.isArray(summary?.mentions) && summary.mentions.length > 0;
-  const displayMessage = (hasMentions ? renderedMessage : rawMessage) || trimString(summary.contentSummary);
-  return [
-    'Inbound Feishu message.',
-    `Chat type: ${summary.chatType || 'unknown'}`,
-    summary.messageType ? `Message type: ${summary.messageType}` : '',
-    summary.chatId ? `Chat ID: ${summary.chatId}` : '',
-    summary.messageId ? `Message ID: ${summary.messageId}` : '',
-    summary.threadId ? `Thread ID: ${summary.threadId}` : '',
-    summary.sender?.openId ? `Sender open_id: ${summary.sender.openId}` : '',
-    summary.sender?.userId ? `Sender user_id: ${summary.sender.userId}` : '',
-    summary.sender?.unionId ? `Sender union_id: ${summary.sender.unionId}` : '',
-    summary.tenantKey ? `Tenant key: ${summary.tenantKey}` : '',
-    '',
-    hasMentions ? 'User message (rendered mentions):' : 'User message:',
-    displayMessage || '[non-text or empty message]',
-    ...buildMentionPrompt(summary, rawMessage),
-    '',
-    'Write the exact plain-text Feishu reply to send back. If you should stay silent, output an empty string.',
-  ].filter(Boolean).join('\n');
+  const displayMessage = renderedMessage || rawMessage || trimString(summary.contentSummary) || '[non-text or empty message]';
+  const senderName = trimString(summary?.sender?.name || summary?.sender?.displayName);
+  const senderPrefix = summary?.chatType === 'group' && senderName ? `${senderName}: ` : '';
+  return `${senderPrefix}${displayMessage}`;
+}
+
+function buildSessionSourceContext(summary) {
+  const context = {
+    connector: 'feishu',
+    chatType: trimString(summary?.chatType),
+    chatId: trimString(summary?.chatId),
+  };
+  const chatName = trimString(summary?.chatName);
+  if (chatName) context.chatName = chatName;
+  return context;
+}
+
+function buildMessageSourceContext(summary) {
+  const context = {
+    connector: 'feishu',
+    messageId: trimString(summary?.messageId),
+    chatType: trimString(summary?.chatType),
+  };
+  const senderName = trimString(summary?.sender?.name || summary?.sender?.displayName);
+  if (senderName) {
+    context.sender = { name: senderName };
+  }
+  const mentions = (Array.isArray(summary?.mentions) ? summary.mentions : [])
+    .map((mention) => {
+      const name = mentionDisplayName(mention);
+      const token = trimString(mention?.key);
+      if (!name && !token) return null;
+      return {
+        ...(name ? { name } : {}),
+        ...(token ? { token } : {}),
+      };
+    })
+    .filter(Boolean);
+  if (mentions.length > 0) {
+    context.mentions = mentions;
+  }
+  const contentSummary = trimString(summary?.contentSummary);
+  if (contentSummary) {
+    context.contentSummary = contentSummary;
+  }
+  return context;
 }
 
 async function readOwnerToken() {
@@ -1054,10 +1180,24 @@ async function loadAssistantReply(requester, sessionId, runId, requestId) {
 }
 
 function normalizeReplyText(text) {
-  const normalized = stripHiddenBlocks(String(text || '').replace(/\r\n/g, '\n')).trim();
+  const normalized = stripOutboundEmojiArtifacts(stripHiddenBlocks(String(text || '').replace(/\r\n/g, '\n'))).trim();
   if (!normalized) return '';
   if (normalized.length <= MAX_FEISHU_TEXT_LENGTH) return normalized;
   return `${normalized.slice(0, MAX_FEISHU_TEXT_LENGTH - 16).trimEnd()}\n\n[truncated]`;
+}
+
+function stripOutboundEmojiArtifacts(text) {
+  return String(text || '')
+    .replace(UNICODE_EMOJI_PATTERN, ' ')
+    .replace(FEISHU_EMOJI_ALIAS_PATTERN, ' ')
+    .replace(/[\u200D\uFE0E\uFE0F]/g, '')
+    .replace(/\s+([,.;:!?，。！？；：、])/g, '$1')
+    .replace(/([([{（【])\s+/g, '$1')
+    .replace(/\s+([)\]}）】])/g, '$1')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n');
 }
 
 function isMainModule() {
@@ -1180,17 +1320,132 @@ async function requestRemoteLab(runtime, path, options = {}) {
   return result;
 }
 
-async function createOrReuseSession(runtime, summary) {
+async function loadRemoteLabSession(runtime, sessionId) {
+  const result = await requestRemoteLab(runtime, `/api/sessions/${sessionId}`);
+  if (!result.response.ok || !result.json?.session) {
+    throw new Error(result.json?.error || result.text || `Failed to load session ${sessionId}`);
+  }
+  return result.json.session;
+}
+
+function getRemoteLabSessionQueueCount(session) {
+  return Number.isInteger(session?.activity?.queue?.count) ? session.activity.queue.count : 0;
+}
+
+function isRemoteLabSessionBusy(session) {
+  return trimString(session?.activity?.run?.state).toLowerCase() === 'running'
+    || trimString(session?.activity?.compact?.state).toLowerCase() === 'pending'
+    || getRemoteLabSessionQueueCount(session) > 0;
+}
+
+async function waitForSessionReady(runtime, sessionId, initialSession = null) {
+  const deadline = Date.now() + RUN_POLL_TIMEOUT_MS;
+  let session = initialSession
+    && initialSession.id === sessionId
+    && initialSession.activity
+    ? initialSession
+    : null;
+  while (Date.now() < deadline) {
+    if (!session) {
+      session = await loadRemoteLabSession(runtime, sessionId);
+    }
+    if (!isRemoteLabSessionBusy(session)) {
+      return session;
+    }
+    await delay(RUN_POLL_INTERVAL_MS);
+    session = null;
+  }
+  throw new Error(`session ${sessionId} remained busy after ${RUN_POLL_TIMEOUT_MS}ms`);
+}
+
+async function loadRemoteLabEvents(runtime, sessionId) {
+  const result = await requestRemoteLab(runtime, `/api/sessions/${sessionId}/events?filter=all`);
+  if (!result.response.ok || !Array.isArray(result.json?.events)) {
+    throw new Error(result.json?.error || result.text || `Failed to load session events for ${sessionId}`);
+  }
+  return result.json.events;
+}
+
+function sourceContextReferencesRequest(sourceContext, requestId, messageId) {
+  if (!sourceContext || typeof sourceContext !== 'object' || Array.isArray(sourceContext)) {
+    return false;
+  }
+
+  const normalizedRequestId = trimString(requestId);
+  const normalizedMessageId = trimString(messageId);
+  if (normalizedRequestId && trimString(sourceContext.requestId) === normalizedRequestId) {
+    return true;
+  }
+  if (normalizedMessageId && trimString(sourceContext.messageId) === normalizedMessageId) {
+    return true;
+  }
+
+  if (!Array.isArray(sourceContext.queuedMessages)) {
+    return false;
+  }
+
+  return sourceContext.queuedMessages.some((entry) => {
+    if (!entry || typeof entry !== 'object') return false;
+    if (normalizedRequestId && trimString(entry.requestId) === normalizedRequestId) {
+      return true;
+    }
+    return sourceContextReferencesRequest(entry.sourceContext, normalizedRequestId, normalizedMessageId);
+  });
+}
+
+function findQueuedRequestRunId(events, { requestId, messageId, sinceSeq = 0 } = {}) {
+  const normalizedRequestId = trimString(requestId);
+  const normalizedMessageId = trimString(messageId);
+
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event || event.type !== 'message' || event.role !== 'user') {
+      continue;
+    }
+    if (Number.isInteger(sinceSeq) && Number.isInteger(event.seq) && event.seq <= sinceSeq) {
+      continue;
+    }
+
+    const runId = trimString(event.runId);
+    if (!runId) {
+      continue;
+    }
+    if (normalizedRequestId && trimString(event.requestId) === normalizedRequestId) {
+      return runId;
+    }
+    if (sourceContextReferencesRequest(event.sourceContext, normalizedRequestId, normalizedMessageId)) {
+      return runId;
+    }
+  }
+
+  return '';
+}
+
+async function waitForQueuedRequestRun(runtime, sessionId, match = {}) {
+  const deadline = Date.now() + RUN_POLL_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const events = await loadRemoteLabEvents(runtime, sessionId);
+    const runId = findQueuedRequestRunId(events, match);
+    if (runId) {
+      return runId;
+    }
+    await delay(RUN_POLL_INTERVAL_MS);
+  }
+  throw new Error(`queued request timed out after ${RUN_POLL_TIMEOUT_MS}ms`);
+}
+
+async function createOrReuseSession(runtime, summary, runtimeSelection) {
+  const sourceName = runtime.config.region === 'lark-global' ? 'Lark' : 'Feishu';
   const payload = {
     folder: runtime.config.sessionFolder,
-    tool: runtime.config.sessionTool,
+    tool: runtimeSelection.tool,
     name: buildSessionName(summary),
-    appId: REMOTELAB_SESSION_APP_ID,
-    appName: runtime.config.region === 'lark-global' ? 'Lark' : 'Feishu',
+    sourceId: 'feishu',
+    sourceName,
     group: 'Feishu',
     description: buildSessionDescription(summary),
     systemPrompt: runtime.config.systemPrompt,
     externalTriggerId: buildExternalTriggerId(summary),
+    sourceContext: buildSessionSourceContext(summary),
   };
   const result = await requestRemoteLab(runtime, '/api/sessions', {
     method: 'POST',
@@ -1202,28 +1457,33 @@ async function createOrReuseSession(runtime, summary) {
   return result.json.session;
 }
 
-async function submitRemoteLabMessage(runtime, sessionId, summary) {
+async function submitRemoteLabMessage(runtime, sessionId, summary, runtimeSelection) {
   const payload = {
     requestId: buildRequestId(summary),
     text: buildRemoteLabMessage(summary),
-    tool: runtime.config.sessionTool,
-    thinking: runtime.config.thinking === true,
+    tool: runtimeSelection.tool,
+    sourceContext: buildMessageSourceContext(summary),
   };
-  if (runtime.config.model) payload.model = runtime.config.model;
-  if (runtime.config.effort) payload.effort = runtime.config.effort;
+  if (runtimeSelection.thinking) payload.thinking = true;
+  if (runtimeSelection.model) payload.model = runtimeSelection.model;
+  if (runtimeSelection.effort) payload.effort = runtimeSelection.effort;
 
   const result = await requestRemoteLab(runtime, `/api/sessions/${sessionId}/messages`, {
     method: 'POST',
     body: payload,
   });
-  if (![200, 202].includes(result.response.status) || !result.json?.run?.id) {
+  const queued = result.json?.queued === true;
+  const duplicate = result.json?.duplicate === true;
+  const runId = trimString(result.json?.run?.id);
+  if (![200, 202].includes(result.response.status) || (!runId && !queued && !duplicate)) {
     throw new Error(result.json?.error || result.text || `Failed to submit session message (${result.response.status})`);
   }
 
   return {
     requestId: payload.requestId,
-    runId: result.json.run.id,
-    duplicate: result.json?.duplicate === true,
+    runId: runId || null,
+    duplicate,
+    queued,
   };
 }
 
@@ -1246,22 +1506,60 @@ async function waitForRunCompletion(runtime, runId) {
   throw new Error(`run timed out after ${RUN_POLL_TIMEOUT_MS}ms`);
 }
 
+async function resolveFeishuRuntimeSelection(runtime) {
+  const uiSelection = await loadUiRuntimeSelection();
+  return resolveExternalRuntimeSelection({
+    uiSelection,
+    mode: runtime?.config?.runtimeSelectionMode || DEFAULT_RUNTIME_SELECTION_MODE,
+    fallback: {
+      tool: runtime?.config?.sessionTool || DEFAULT_SESSION_TOOL,
+      model: runtime?.config?.model || '',
+      effort: runtime?.config?.effort || '',
+      thinking: runtime?.config?.thinking === true,
+    },
+    defaultTool: DEFAULT_SESSION_TOOL,
+  });
+}
+
 async function generateRemoteLabReply(runtime, summary) {
-  const session = await createOrReuseSession(runtime, summary);
-  const submission = await submitRemoteLabMessage(runtime, session.id, summary);
-  await waitForRunCompletion(runtime, submission.runId);
+  const runtimeSelection = await resolveFeishuRuntimeSelection(runtime);
+  const session = await createOrReuseSession(runtime, summary, runtimeSelection);
+  const readySession = await waitForSessionReady(runtime, session.id, session);
+  const baselineSeq = Number.isInteger(readySession?.latestSeq) ? readySession.latestSeq : 0;
+  const submission = await submitRemoteLabMessage(runtime, session.id, summary, runtimeSelection);
+  let runId = submission.runId;
+  if (!runId && submission.queued) {
+    runId = await waitForQueuedRequestRun(runtime, session.id, {
+      requestId: submission.requestId,
+      messageId: summary.messageId,
+      sinceSeq: baselineSeq,
+    });
+  }
+  if (!runId && submission.duplicate) {
+    return {
+      sessionId: session.id,
+      runId: '',
+      requestId: submission.requestId,
+      duplicate: true,
+      queued: submission.queued,
+      replyText: '',
+      silent: true,
+    };
+  }
+  await waitForRunCompletion(runtime, runId);
   const replyEvent = await loadAssistantReply(
     (path) => requestRemoteLab(runtime, path),
     session.id,
-    submission.runId,
+    runId,
     submission.requestId,
   );
   const replyText = normalizeReplyText(replyEvent?.content);
   return {
     sessionId: session.id,
-    runId: submission.runId,
+    runId,
     requestId: submission.requestId,
     duplicate: submission.duplicate,
+    queued: submission.queued,
     replyText,
     silent: !replyText,
   };
@@ -1281,14 +1579,79 @@ function escapeFeishuMentionValue(value) {
 
 function compileFeishuReplyText(text, mentions) {
   let compiled = normalizeReplyText(text);
-  for (const mention of Array.isArray(mentions) ? mentions : []) {
-    const token = trimString(mention?.key);
-    const targetId = resolveMentionTargetId(mention);
-    if (!token || !targetId) continue;
+  const normalizedMentions = (Array.isArray(mentions) ? mentions : [])
+    .map((mention) => ({
+      mention,
+      token: trimString(mention?.key),
+      targetId: resolveMentionTargetId(mention),
+      displayName: mentionDisplayName(mention),
+    }))
+    .filter((entry) => entry.targetId && (entry.token || entry.displayName));
+  for (const { mention, token, targetId } of normalizedMentions.sort((left, right) => right.token.length - left.token.length)) {
+    if (!token) continue;
     const tag = `<at user_id="${escapeFeishuMentionValue(targetId)}">${escapeFeishuMentionValue(mentionDisplayName(mention))}</at>`;
     compiled = compiled.split(token).join(tag);
   }
+  for (const { mention, displayName, targetId } of normalizedMentions.sort((left, right) => right.displayName.length - left.displayName.length)) {
+    if (!displayName) continue;
+    const alias = `@${displayName}`;
+    const tag = `<at user_id="${escapeFeishuMentionValue(targetId)}">${escapeFeishuMentionValue(mentionDisplayName(mention))}</at>`;
+    compiled = compiled.split(alias).join(tag);
+  }
   return compiled;
+}
+
+function isProcessingReactionEnabled(runtime) {
+  return runtime?.config?.processingReaction?.enabled === true;
+}
+
+async function addProcessingReaction(runtime, summary) {
+  if (!isProcessingReactionEnabled(runtime)) {
+    return null;
+  }
+  const messageId = trimString(summary?.messageId);
+  if (!messageId) {
+    return null;
+  }
+  const emojiType = normalizeReactionEmojiType(runtime?.config?.processingReaction?.emojiType);
+  const response = await runtime.appClient.im.v1.messageReaction.create({
+    path: {
+      message_id: messageId,
+    },
+    data: {
+      reaction_type: {
+        emoji_type: emojiType,
+      },
+    },
+  });
+  if ((response.code !== undefined && response.code !== 0) || !response.data?.reaction_id) {
+    throw new Error(response.msg || 'Failed to add Feishu processing reaction');
+  }
+  return {
+    reactionId: response.data.reaction_id,
+    emojiType: response.data?.reaction_type?.emoji_type || emojiType,
+  };
+}
+
+async function removeProcessingReaction(runtime, summary, reaction) {
+  if (runtime?.config?.processingReaction?.removeOnCompletion === false) {
+    return false;
+  }
+  const messageId = trimString(summary?.messageId);
+  const reactionId = trimString(reaction?.reactionId);
+  if (!messageId || !reactionId) {
+    return false;
+  }
+  const response = await runtime.appClient.im.v1.messageReaction.delete({
+    path: {
+      message_id: messageId,
+      reaction_id: reactionId,
+    },
+  });
+  if (response.code !== undefined && response.code !== 0) {
+    throw new Error(response.msg || 'Failed to remove Feishu processing reaction');
+  }
+  return true;
 }
 
 async function sendFeishuText(runtime, summary, text) {
@@ -1486,6 +1849,8 @@ async function handleMessage(runtime, summary, sourceLabel, helpers = {}) {
   const markHandled = helpers.markMessageHandled || markMessageHandled;
   const generateReply = helpers.generateRemoteLabReply || generateRemoteLabReply;
   const sendText = helpers.sendFeishuText || sendFeishuText;
+  const addReaction = helpers.addProcessingReaction || addProcessingReaction;
+  const removeReaction = helpers.removeProcessingReaction || removeProcessingReaction;
 
   if (!isProcessableMessage(summary)) {
     return;
@@ -1498,6 +1863,7 @@ async function handleMessage(runtime, summary, sourceLabel, helpers = {}) {
   }
 
   runtime.processingMessageIds.add(summary.messageId);
+  let processingReaction = null;
   try {
     const messageType = trimString(summary.messageType).toLowerCase();
     if (messageType && messageType !== 'text') {
@@ -1530,9 +1896,36 @@ async function handleMessage(runtime, summary, sourceLabel, helpers = {}) {
       }
     }
 
+    try {
+      processingReaction = await addReaction(runtime, summary);
+    } catch (reactionError) {
+      console.warn(`[feishu-connector] failed to add processing reaction for ${summary.messageId}: ${reactionError?.message || reactionError}`);
+    }
+
     const generated = await generateReply(runtime, summary);
     const replyText = normalizeReplyText(generated.replyText);
     if (!replyText) {
+      const confirmationText = generated.duplicate === true
+        ? ''
+        : normalizeReplyText(runtime?.config?.silentConfirmationText);
+      if (confirmationText) {
+        const reply = await sendText(runtime, summary, confirmationText);
+        await markHandled(runtime.storagePaths.handledMessagesPath, summary.messageId, {
+          status: 'confirmation_sent',
+          sourceLabel,
+          chatId: summary.chatId,
+          sessionId: generated.sessionId,
+          runId: generated.runId,
+          requestId: generated.requestId,
+          duplicate: generated.duplicate,
+          reason: 'empty_assistant_reply',
+          confirmationText,
+          responseMessageId: reply.message_id || '',
+          repliedAt: nowIso(),
+        });
+        console.log(`[feishu-connector] sent confirmation for ${summary.messageId} with ${reply.message_id}`);
+        return;
+      }
       await markHandled(runtime.storagePaths.handledMessagesPath, summary.messageId, {
         status: 'silent_no_reply',
         sourceLabel,
@@ -1541,9 +1934,9 @@ async function handleMessage(runtime, summary, sourceLabel, helpers = {}) {
         runId: generated.runId,
         requestId: generated.requestId,
         duplicate: generated.duplicate,
-        reason: 'empty_assistant_reply',
+        reason: generated.duplicate === true ? 'duplicate_request' : 'empty_assistant_reply',
       });
-      console.log(`[feishu-connector] no reply sent for ${summary.messageId} (empty assistant reply)`);
+      console.log(`[feishu-connector] no reply sent for ${summary.messageId} (${generated.duplicate === true ? 'duplicate request' : 'empty assistant reply'})`);
       return;
     }
     const reply = await sendText(runtime, summary, replyText);
@@ -1576,6 +1969,13 @@ async function handleMessage(runtime, summary, sourceLabel, helpers = {}) {
       console.error(`[feishu-connector] fallback send failed for ${summary.messageId}:`, sendError?.stack || sendError);
     }
   } finally {
+    if (processingReaction) {
+      try {
+        await removeReaction(runtime, summary, processingReaction);
+      } catch (reactionError) {
+        console.warn(`[feishu-connector] failed to remove processing reaction for ${summary.messageId}: ${reactionError?.message || reactionError}`);
+      }
+    }
     runtime.processingMessageIds.delete(summary.messageId);
   }
 }
@@ -1585,11 +1985,14 @@ export {
   buildApprovedChatReply,
   buildChatAccessStatusReply,
   buildRemoteLabMessage,
+  buildSessionDescription,
+  claimConnectorPidLock,
   compileFeishuReplyText,
   createRuntimeContext,
   ensureAuthCookie,
   ensureAllowedSendersFile,
   extractLocalCommand,
+  addProcessingReaction,
   generateRemoteLabReply,
   grantSenderAccess,
   handleChatMemberUserAdded,
@@ -1598,8 +2001,11 @@ export {
   loadPersistedAccessState,
   loadConfig,
   normalizeAllowedSenders,
+  normalizeProcessingReactionConfig,
   normalizeReplyText,
   queueAccessStateFlush,
+  releaseConnectorPidLock,
+  removeProcessingReaction,
   snapshotAccessState,
   summarizeChatMemberUserAddedEvent,
   summarizeEvent,
@@ -1609,6 +2015,10 @@ export {
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   const config = await loadConfig(options.configPath);
+  const connectorPidLock = await claimConnectorPidLock(config.storageDir);
+  process.on('exit', () => {
+    releaseConnectorPidLock(connectorPidLock);
+  });
   const accessState = await loadPersistedAccessState(config.intakePolicy);
   const storagePaths = {
     eventsLogPath: join(config.storageDir, 'events.jsonl'),
@@ -1674,7 +2084,9 @@ async function main() {
   console.log(`[feishu-connector] handled messages: ${storagePaths.handledMessagesPath}`);
   console.log(`[feishu-connector] RemoteLab base URL: ${config.chatBaseUrl}`);
   console.log(`[feishu-connector] session folder: ${config.sessionFolder}`);
-  console.log(`[feishu-connector] session tool: ${config.sessionTool}`);
+  console.log(
+    `[feishu-connector] runtime selection: mode=${config.runtimeSelectionMode} fallbackTool=${config.sessionTool} fallbackModel=${config.model || '(default)'} fallbackEffort=${config.effort || '(default)'} fallbackThinking=${config.thinking ? 'on' : 'off'}`,
+  );
 
   if (options.replayLast) {
     const summary = await loadLatestReplayableSummary(storagePaths.eventsLogPath);

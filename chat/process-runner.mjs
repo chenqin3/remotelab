@@ -2,7 +2,16 @@ import { homedir } from 'os';
 import { resolve, join } from 'path';
 import { createClaudeAdapter, buildClaudeArgs } from './adapters/claude.mjs';
 import { createCodexAdapter, buildCodexArgs } from './adapters/codex.mjs';
-import { getToolDefinitionAsync, getToolCommandAsync, resolveToolCommandPathAsync } from '../lib/tools.mjs';
+import {
+  buildToolProcessEnvOverrides,
+  getToolDefinitionAsync,
+  getToolCommandAsync,
+  resolveToolCommandPathAsync,
+} from '../lib/tools.mjs';
+import {
+  formatAttachmentContextReference,
+  getAttachmentSavedPath,
+} from './attachment-utils.mjs';
 import { pathExists } from './fs-utils.mjs';
 
 export function resolveCwd(folder) {
@@ -29,6 +38,7 @@ export async function resolveCommand(cmd) {
 export async function createToolInvocation(toolId, prompt, options = {}) {
   const tool = await getToolDefinitionAsync(toolId);
   const command = tool?.command || await getToolCommandAsync(toolId);
+  const envOverrides = buildToolProcessEnvOverrides(tool || { id: toolId });
   const runtimeFamily = tool?.runtimeFamily
     || (toolId === 'claude' ? 'claude-stream-json' : toolId === 'codex' ? 'codex-json' : null);
   const isClaudeFamily = runtimeFamily === 'claude-stream-json';
@@ -47,6 +57,7 @@ export async function createToolInvocation(toolId, prompt, options = {}) {
       allowedTools: options.allowedTools,
       thinking: options.thinking,
       model: options.model,
+      effort: options.effort,
     });
   } else if (isCodexFamily) {
     adapter = createCodexAdapter();
@@ -54,6 +65,7 @@ export async function createToolInvocation(toolId, prompt, options = {}) {
       threadId: options.codexThreadId,
       model: options.model,
       reasoningEffort: options.effort,
+      developerInstructions: options.developerInstructions,
       systemPrefix: options.systemPrefix,
     });
   } else {
@@ -65,10 +77,19 @@ export async function createToolInvocation(toolId, prompt, options = {}) {
       allowedTools: options.allowedTools,
       thinking: options.thinking,
       model: options.model,
+      effort: options.effort,
     });
   }
 
-  return { command, adapter, args, isClaudeFamily, isCodexFamily };
+  return {
+    command,
+    adapter,
+    args,
+    envOverrides,
+    isClaudeFamily,
+    isCodexFamily,
+    runtimeFamily,
+  };
 }
 
 function describeAttachmentLabel(attachment) {
@@ -80,9 +101,13 @@ function describeAttachmentLabel(attachment) {
 
 export function prependAttachmentPaths(prompt, images) {
   const paths = (images || [])
-    .map((img) => ({ savedPath: img?.savedPath, label: describeAttachmentLabel(img) }))
+    .map((img) => ({
+      savedPath: getAttachmentSavedPath(img),
+      reference: formatAttachmentContextReference(img),
+      label: describeAttachmentLabel(img),
+    }))
     .filter((entry) => entry.savedPath);
   if (paths.length === 0) return prompt;
-  const refs = paths.map((entry) => `[User attached ${entry.label}: ${entry.savedPath}]`).join('\n');
+  const refs = paths.map((entry) => `[User attached ${entry.label}: ${entry.reference}]`).join('\n');
   return `${refs}\n\n${prompt}`;
 }

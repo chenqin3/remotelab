@@ -57,8 +57,17 @@ The CLI supports:
 - `ingest` — import `.eml` files or a directory of emails
 - `queue` — inspect `review`, `quarantine`, or `approved`
 - `approve` — mark a reviewed email as AI-eligible
-- `outbound status|configure-cloudflare-worker|configure-apple-mail` — configure the outbound sender
-- `automation status|configure` — configure the chat-server-backed reply worker
+- `send` — send a direct outbound email through the configured provider
+- `outbound status|configure-cloudflare-worker|configure-resend-api|configure-apple-mail` — configure the outbound sender
+- `automation status|configure` — configure the chat-server-backed session/reply worker
+
+Recommended low-cost outbound path:
+
+- use `remotelab mail send --to ... --subject ... --text ...` as the stable agent-facing send entry
+- new mailbox roots default to `resend_api`, so exporting `RESEND_API_KEY` is enough for many instances to start sending immediately with the mailbox identity as `from`
+- prefer `remotelab mail outbound configure-resend-api` when you want to pin sender details explicitly for arbitrary public recipients on a custom sender domain
+- use `remotelab mail outbound status` to confirm whether the default low-cost route is ready or still missing setup
+- keep `configure-cloudflare-worker` for verified internal Email Routing destinations and `configure-apple-mail` as a local fallback path
 
 Queue layout:
 
@@ -88,8 +97,28 @@ Key design choices:
 - The worker creates a normal RemoteLab chat session through the same session API the UI uses.
 - The session carries a one-shot completion target bound to that specific request ID.
 - When the run finishes, the completion target reads the final assistant message for that run and sends it through the configured outbound email provider.
+
+## Session-only intake mode
+
+- `automation.deliveryMode` supports `reply_email` and `session_only`.
+- `reply_email` keeps the existing completion-target path and tries to send a mail reply when the run finishes.
+- `session_only` still creates a normal RemoteLab session from the inbound email, but it stops after submitting the first user message.
+- Queue items in `session_only` mode settle as `submitted_to_session` instead of waiting for outbound delivery.
+
+## Instance alias routing
+
+- The mailbox keeps one primary identity such as `rowan@jiujianian.dev`.
+- Guest instances can be addressed through plus aliases such as `rowan+trial6@jiujianian.dev`.
+- When the mailbox identity uses `instanceAddressMode: local_part`, guest instances can instead use direct addresses such as `trial6@jiujianian.dev`.
+- Cloudflare forwards the real envelope recipient (`rcptTo`) to the local bridge, and the local mailbox worker resolves `trial6` against the host mailbox runtime registry, which merges `~/.config/remotelab/guest-instances.json` with legacy `trial/trial2/...` runtimes discovered from LaunchAgents and local instance roots.
+- On this machine, the legacy bare `trial` runtime is also exposed as a compatibility mailbox alias `trial1@...`, so the old first-trial instance can receive mail without being renamed.
+- When the guest instance exists, the worker uses that instance's `localBaseUrl` and `authFile` automatically, so a new guest instance naturally gains a matching inbound email alias without a separate mailbox account.
+- Outbound replies can reuse the same Cloudflare Worker deployment for the primary mailbox address and same-domain instance aliases, so a routed message to `trial1@...` can reply back out as `trial1@...` instead of falling back to `rowan@...`.
+- Direct per-instance addresses work best as one literal Worker route per guest address. Plus aliases such as `rowan+trial6@...` require Email Routing subaddressing to be enabled. A catch-all Worker route can still help with typo/privacy handling, but it does not replace literal direct-address routes.
+- On this machine, the Cloudflare Email Routing API does not accept the OAuth token from `wrangler login`; use `CLOUDFLARE_API_TOKEN` or `CLOUDFLARE_GLOBAL_API_KEY`/`CLOUDFLARE_API_KEY` plus `CLOUDFLARE_EMAIL`.
+- `node scripts/agent-mail-cloudflare-routing.mjs status --live` prints the desired and live Cloudflare state, `sync` can push the routable shape, and `probe --address <email>` does a live SMTP RCPT check against the domain MX records.
 - Delivery state is written back into the mailbox item, so `approved/` items can show `processing_for_reply`, `reply_sent`, or `reply_failed`.
-- The preferred outbound path is the Cloudflare Worker fetch endpoint backed by Cloudflare `send_email`, with `apple_mail` still available for local fallback testing.
+- The default outbound path is now `resend_api` for the lowest-friction public-internet delivery path, while the Cloudflare Worker fetch endpoint remains useful for verified internal destinations and `apple_mail` stays available for local fallback testing.
 - The preferred inbound path is Cloudflare Email Routing -> thin Worker ingress -> local mailbox bridge -> local agent-mail-worker, so provider logic stays thin and business logic stays in RemoteLab-owned code.
 
 ## Public ingress architecture configured on this machine

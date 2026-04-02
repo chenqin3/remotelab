@@ -1,7 +1,7 @@
 import { spawn } from 'child_process';
 import { createInterface } from 'readline';
 import { readLastTurnEvents } from './history.mjs';
-import { fullPath } from '../lib/tools.mjs';
+import { buildToolProcessEnv } from '../lib/user-shell-env.mjs';
 import { createToolInvocation, resolveCommand, resolveCwd } from './process-runner.mjs';
 import {
   normalizeGeneratedSessionTitle,
@@ -16,6 +16,7 @@ import {
   normalizeSessionWorkflowPriority,
   normalizeSessionWorkflowState,
 } from './session-workflow-state.mjs';
+import { normalizeSessionTaskCard } from './session-task-card.mjs';
 
 function clipPromptText(value, maxChars) {
   const text = typeof value === 'string' ? value.trim() : '';
@@ -83,129 +84,6 @@ function formatHistoryForPrompt(events) {
   });
 }
 
-function describeSessionActivity(session) {
-  const parts = [];
-  const runState = session?.activity?.run?.state;
-  const queueCount = Number.isInteger(session?.activity?.queue?.count)
-    ? session.activity.queue.count
-    : 0;
-  if (runState === 'running') {
-    parts.push('running');
-  }
-  if (queueCount > 0) {
-    parts.push(`${queueCount} queued`);
-  }
-  if (session?.activity?.compact?.state === 'pending') {
-    parts.push('compacting');
-  }
-  const workflowState = normalizeSessionWorkflowState(session?.workflowState || '');
-  if (workflowState) {
-    parts.push(`state=${workflowState}`);
-  }
-  const workflowPriority = normalizeSessionWorkflowPriority(session?.workflowPriority || '');
-  if (workflowPriority) {
-    parts.push(`priority=${workflowPriority}`);
-  }
-  return parts.join(', ');
-}
-
-function formatActiveBoardSessionsForPrompt(sessions, currentSessionId) {
-  const orderedSessions = [...(Array.isArray(sessions) ? sessions : [])].sort((a, b) => {
-    const aCurrent = a?.id === currentSessionId ? 1 : 0;
-    const bCurrent = b?.id === currentSessionId ? 1 : 0;
-    return bCurrent - aCurrent;
-  });
-  const lines = [];
-  for (const session of orderedSessions) {
-    if (!session?.id) continue;
-    const parts = [
-      `id=${session.id}`,
-      `title=${JSON.stringify(session.name || '(unnamed)')}`,
-    ];
-    const group = normalizeSessionGroup(session.group || '');
-    if (group) parts.push(`group=${JSON.stringify(group)}`);
-    const description = normalizeSessionDescription(session.description || '');
-    if (description) parts.push(`description=${JSON.stringify(description)}`);
-    if (session.folder) parts.push(`folder=${JSON.stringify(session.folder)}`);
-    if (session.sourceName) parts.push(`source=${JSON.stringify(session.sourceName)}`);
-    if (session.appName) parts.push(`app=${JSON.stringify(session.appName)}`);
-    const activity = describeSessionActivity(session);
-    if (activity) parts.push(`activity=${JSON.stringify(activity)}`);
-    if (session.task?.id) {
-      parts.push(`taskId=${JSON.stringify(session.task.id)}`);
-      if (session.task.title) parts.push(`taskTitle=${JSON.stringify(session.task.title)}`);
-      if (session.task.projectLabel) parts.push(`taskProject=${JSON.stringify(session.task.projectLabel)}`);
-    }
-    if (session.board?.columnLabel) {
-      parts.push(`board=${JSON.stringify(`${session.board.columnLabel} @ ${session.board.order ?? 0}`)}`);
-    }
-    if (session.id === currentSessionId) {
-      parts.push('current=true');
-    }
-    const updatedAt = session.lastEventAt || session.updatedAt || session.created || '';
-    if (updatedAt) parts.push(`updatedAt=${JSON.stringify(updatedAt)}`);
-    lines.push(`- ${parts.join(' | ')}`);
-  }
-  return lines.join('\n');
-}
-
-function formatExistingBoardLayoutForPrompt(layout) {
-  const columns = Array.isArray(layout?.columns) ? layout.columns : [];
-  const placements = Array.isArray(layout?.placements) ? layout.placements : [];
-  if (columns.length === 0) return '';
-  const lines = [];
-  for (const column of columns) {
-    const placed = placements
-      .filter((placement) => placement.columnKey === column.key)
-      .sort((a, b) => (Number(a.order || 0) - Number(b.order || 0)))
-      .map((placement) => `${placement.sessionId}${placement.priority ? `(${placement.priority})` : ''}`);
-    lines.push(`- ${column.label} [${column.key}]${placed.length > 0 ? `: ${placed.join(', ')}` : ''}`);
-  }
-  return lines.join('\n');
-}
-
-function formatExistingTaskBoardForPrompt(state) {
-  const columns = Array.isArray(state?.columns) ? state.columns : [];
-  const tasks = Array.isArray(state?.tasks) ? state.tasks : [];
-  const assignments = Array.isArray(state?.assignments) ? state.assignments : [];
-  const placements = Array.isArray(state?.placements) ? state.placements : [];
-  if (columns.length === 0 && tasks.length === 0) return '';
-
-  const lines = [];
-  if (columns.length > 0) {
-    lines.push('Columns:');
-    for (const column of columns) {
-      const placedTaskIds = placements
-        .filter((placement) => placement.columnKey === column.key)
-        .sort((a, b) => Number(a.order || 0) - Number(b.order || 0))
-        .map((placement) => `${placement.taskId}${placement.priority ? `(${placement.priority})` : ''}`);
-      lines.push(`- ${column.label} [${column.key}]${placedTaskIds.length > 0 ? `: ${placedTaskIds.join(', ')}` : ''}`);
-    }
-  }
-
-  if (tasks.length > 0) {
-    lines.push('Tasks:');
-    for (const task of tasks) {
-      if (!task?.id) continue;
-      const relatedSessions = assignments
-        .filter((assignment) => assignment.taskId === task.id)
-        .map((assignment) => assignment.sessionId);
-      const parts = [
-        `id=${task.id}`,
-        `title=${JSON.stringify(task.title || '(untitled)')}`,
-      ];
-      if (task.projectLabel) parts.push(`project=${JSON.stringify(task.projectLabel)}`);
-      if (task.priority) parts.push(`priority=${JSON.stringify(task.priority)}`);
-      if (task.boardSummary) parts.push(`summary=${JSON.stringify(clipPromptText(task.boardSummary, 180))}`);
-      if (task.nextAction) parts.push(`next=${JSON.stringify(clipPromptText(task.nextAction, 120))}`);
-      if (relatedSessions.length > 0) parts.push(`sessions=${JSON.stringify(relatedSessions.join(', '))}`);
-      lines.push(`- ${parts.join(' | ')}`);
-    }
-  }
-
-  return lines.join('\n');
-}
-
 async function runToolJsonPrompt(sessionMeta, prompt) {
   const {
     id: sessionId,
@@ -220,7 +98,7 @@ async function runToolJsonPrompt(sessionMeta, prompt) {
     throw new Error('Session label suggestion requires an explicit tool');
   }
 
-  const { command, adapter, args } = await createToolInvocation(tool, prompt, {
+  const { command, adapter, args, envOverrides } = await createToolInvocation(tool, prompt, {
     dangerouslySkipPermissions: true,
     model,
     effort,
@@ -233,7 +111,7 @@ async function runToolJsonPrompt(sessionMeta, prompt) {
     `[summarizer] Calling tool=${tool} cmd=${resolvedCmd} model=${model || 'default'} effort=${effort || 'default'} thinking=${!!thinking} for session ${sessionId.slice(0, 8)}`
   );
 
-  const subEnv = { ...process.env, PATH: fullPath };
+  const subEnv = buildToolProcessEnv(envOverrides || {});
   delete subEnv.CLAUDECODE;
   delete subEnv.CLAUDE_CODE_ENTRYPOINT;
 
@@ -292,6 +170,12 @@ function parseJsonObject(modelText) {
   }
 }
 
+function formatTaskCardForPrompt(taskCard) {
+  const normalized = normalizeSessionTaskCard(taskCard);
+  if (!normalized) return '';
+  return JSON.stringify(normalized, null, 2);
+}
+
 export function triggerSessionLabelSuggestion(sessionMeta, onRename, options = {}) {
   console.log(`[summarizer] triggerSessionLabelSuggestion called for session ${sessionMeta.id?.slice(0, 8)}`);
   return runSessionLabelSuggestion(sessionMeta, onRename, options).catch((err) => {
@@ -315,21 +199,10 @@ export function triggerSessionWorkflowStateSuggestion(sessionMeta, options = {})
   });
 }
 
-export function triggerSessionBoardLayoutSuggestion(sessionMeta, options = {}) {
-  console.log(`[board-layout] triggerSessionBoardLayoutSuggestion called for session ${sessionMeta.id?.slice(0, 8)}`);
-  return runSessionBoardLayoutSuggestion(sessionMeta, options).catch((err) => {
-    console.error(`[board-layout] Session board layout suggestion error for ${sessionMeta.id?.slice(0, 8)}: ${err.message}`);
-    return {
-      ok: false,
-      error: err.message,
-    };
-  });
-}
-
-export function triggerSessionTaskBoardSuggestion(sessionMeta, options = {}) {
-  console.log(`[task-board] triggerSessionTaskBoardSuggestion called for session ${sessionMeta.id?.slice(0, 8)}`);
-  return runSessionTaskBoardSuggestion(sessionMeta, options).catch((err) => {
-    console.error(`[task-board] Session task board suggestion error for ${sessionMeta.id?.slice(0, 8)}: ${err.message}`);
+export function triggerSessionTaskCardSuggestion(sessionMeta, options = {}) {
+  console.log(`[task-card] triggerSessionTaskCardSuggestion called for session ${sessionMeta.id?.slice(0, 8)}`);
+  return runSessionTaskCardSuggestion(sessionMeta, options).catch((err) => {
+    console.error(`[task-card] Session task card suggestion error for ${sessionMeta.id?.slice(0, 8)}: ${err.message}`);
     return {
       ok: false,
       error: err.message,
@@ -344,7 +217,6 @@ async function runSessionLabelSuggestion(sessionMeta, onRename, options = {}) {
     name,
     group,
     description,
-    appName,
     sourceName,
     autoRenamePending,
   } = sessionMeta;
@@ -397,15 +269,14 @@ async function runSessionLabelSuggestion(sessionMeta, onRename, options = {}) {
     `Current session name: ${name || '(unnamed)'}`,
     currentGroup ? `Current display group: ${currentGroup}` : '',
     currentDescription ? `Current session description: ${currentDescription}` : '',
-    appName ? `Current app label: ${appName}` : '',
     sourceName ? `Current source label: ${sourceName}` : '',
     promptContext.contextSummary ? `Earlier session context:\n${promptContext.contextSummary}` : '',
     promptContext.scopeRouter ? `Known scope router entries:\n${promptContext.scopeRouter}` : '',
     promptContext.existingSessions ? `Current non-archived sessions:\n${promptContext.existingSessions}` : '',
-    shouldGenerateTitle ? 'The current name is only a temporary draft. Generate a better final title based mainly on the latest user request.' : '',
+    shouldGenerateTitle ? 'The current name is only a temporary draft. Generate a better final title based on the latest full turn, using the user request as the main signal and the assistant reply to sharpen the task wording.' : '',
     shouldGenerateGrouping ? 'Also generate a stable one-level display group for session-list organization. This is not a filesystem path.' : '',
     shouldGenerateTitle ? 'The display group is shown separately in the UI. The title must focus on the specific task inside that group and should not repeat the group/domain words unless disambiguation truly requires it.' : '',
-    shouldGenerateTitle ? 'Likewise, avoid repeating connector, provider, source, or app labels that are already captured elsewhere in session metadata unless they add real disambiguating context.' : '',
+    shouldGenerateTitle ? 'Likewise, avoid repeating connector, provider, or source labels that are already captured elsewhere in session metadata unless they add real disambiguating context.' : '',
     '',
     'Latest turn:',
     turnText,
@@ -528,7 +399,7 @@ async function runSessionWorkflowStateSuggestion(sessionMeta, _options = {}) {
     '- If the assistant delivered the requested result or clearly closed the task, prefer "done".',
     '- If the session is paused, open-ended, or only loosely pending without needing the user right now, choose "parked".',
     '- On failures that require user intervention, prefer "waiting_user". On failures that simply stop progress without a clear ask, prefer "parked".',
-    '- Also choose the user-attention priority for the next glance at the board.',
+    '- Also choose the user-attention priority for the next glance at the session list.',
     '- Use "high" when the user should probably look soon, especially for blockers, approvals, decisions, or important next actions.',
     '- Use "medium" for meaningful open work that matters but is not urgent right now.',
     '- Use "low" for safely parked or completed work that does not deserve immediate attention.',
@@ -582,78 +453,75 @@ async function runSessionWorkflowStateSuggestion(sessionMeta, _options = {}) {
   };
 }
 
-async function runSessionBoardLayoutSuggestion(sessionMeta, _options = {}) {
+async function runSessionTaskCardSuggestion(sessionMeta, _options = {}) {
   const {
     id: sessionId,
     folder,
     name,
-    group,
-    description,
-    currentHistory,
-    activeSessions,
-    existingBoardLayout,
+    sourceName,
+    taskCard,
   } = sessionMeta;
 
-  const historyText = formatHistoryForPrompt(Array.isArray(currentHistory) ? currentHistory : []);
-  const sessionsText = formatActiveBoardSessionsForPrompt(activeSessions, sessionId);
-  if (!sessionsText.trim()) {
+  const lastTurnEvents = await readLastTurnEvents(sessionId, { includeBodies: true });
+  if (lastTurnEvents.length === 0) {
+    console.log(`[task-card] Skipping task card suggestion for ${sessionId.slice(0, 8)}: no history events`);
     return {
       ok: false,
-      skipped: 'no_sessions',
+      skipped: 'no_history',
     };
   }
 
+  const turnText = formatTurnForPrompt(lastTurnEvents);
+  if (!turnText.trim()) {
+    console.log(`[task-card] Skipping task card suggestion for ${sessionId.slice(0, 8)}: empty turn text`);
+    return {
+      ok: false,
+      skipped: 'empty_turn',
+    };
+  }
+
+  const currentTaskCard = formatTaskCardForPrompt(taskCard);
   const prompt = [
-    'You are arranging the RemoteLab owner board for session work.',
-    'This board is a pure UI lens over sessions. You control the columns, their order, and each session placement.',
-    'Your job is not to mirror runtime states. Your job is to help the owner see what deserves attention and to avoid duplicate or overlapping columns.',
-    'Important principles:',
-    '- You may create as many columns as needed, but prefer a compact board with clear semantic buckets.',
-    '- Merge similar work into shared columns instead of inventing near-duplicate lanes.',
-    '- Left-most columns should usually be the most actionable or highest-attention buckets.',
-    '- Every active session must appear exactly once in placements.',
-    '- You may use runtime clues, but runtime state must not force the column structure.',
-    '- Use priority to decide what the owner should look at first: high, medium, or low.',
-    '- If an existing column still makes sense, reuse it instead of renaming everything unnecessarily.',
-    '- Avoid empty columns unless they carry real value right now.',
+    'You are updating backend-owned task memory for a RemoteLab session.',
+    'This task card is hidden state, not user-facing prose.',
+    'Update it after the latest turn using stable facts, not speculative filler.',
+    'Keep it concise, cumulative, and easy for the main assistant to reuse next turn.',
+    'Use "project" mode when the work is multi-step, recurring, or material-heavy; otherwise use "task".',
+    'Use rawMaterials only for concrete artifacts such as files, folders, screenshots, links, exports, recordings, or example outputs that matter for the work.',
+    'Use memory only for durable user preferences, accepted definitions, reusable context, or lasting collaboration knowledge.',
+    'Use reusablePatterns only for short strategy-like lessons, heuristics, or repeatable workflows that the assistant should reuse in later turns or similar sessions.',
+    'Do not put one-off facts, temporary TODOs, or ordinary user preferences into reusablePatterns.',
+    'Use needsFromUser only for information, files, approvals, or decisions the assistant currently needs from the user.',
+    'If something is not clearly supported, leave it empty instead of guessing.',
     '',
-    `Current anchor session folder: ${folder}`,
-    `Current anchor session name: ${name || '(unnamed)'}`,
-    normalizeSessionGroup(group || '') ? `Current anchor session group: ${normalizeSessionGroup(group || '')}` : '',
-    normalizeSessionDescription(description || '') ? `Current anchor session description: ${normalizeSessionDescription(description || '')}` : '',
+    `Session folder: ${folder}`,
+    `Current session name: ${name || '(unnamed)'}`,
+    sourceName ? `Current source label: ${sourceName}` : '',
+    currentTaskCard ? `Current task card:\n${currentTaskCard}` : 'Current task card: none',
     '',
-    'Current anchor session full history:',
-    historyText || '(no history available)',
+    'Latest turn:',
+    turnText,
     '',
-    'All active sessions metadata:',
-    sessionsText,
+    'Write a JSON object with exactly these fields:',
+    '- "mode": "project" or "task".',
+    '- "summary": one short cumulative summary sentence.',
+    '- "goal": one short current goal sentence.',
+    '- "background": array of short factual context bullets.',
+    '- "rawMaterials": array of concrete material references.',
+    '- "assumptions": array of active assumptions worth carrying.',
+    '- "knownConclusions": array of established findings or decisions.',
+    '- "reusablePatterns": array of short reusable strategies or heuristics learned from the work so far.',
+    '- "nextSteps": array of likely next actions already implied by the work.',
+    '- "memory": array of durable reusable user/context memory.',
+    '- "needsFromUser": array of current missing user inputs or decisions.',
     '',
-    formatExistingBoardLayoutForPrompt(existingBoardLayout)
-      ? `Existing board layout:\n${formatExistingBoardLayoutForPrompt(existingBoardLayout)}`
-      : '',
-    '',
-    'Respond with ONLY valid JSON using exactly this shape:',
-    '{',
-    '  "columns": [',
-    '    { "key": "focus_now", "label": "Focus now", "order": 10, "description": "Optional short description" }',
-    '  ],',
-    '  "placements": [',
-    '    { "sessionId": "exact-session-id", "columnKey": "focus_now", "order": 10, "priority": "high", "reason": "short reason" }',
-    '  ]',
-    '}',
-    'Rules for JSON output:',
-    '- Use exact session ids from the provided metadata.',
-    '- Include every active session exactly once in placements.',
-    '- Use only "high", "medium", or "low" for priority.',
-    '- Use integer order values; lower order means earlier from left to right for columns and top to bottom for cards.',
-    '- Keep descriptions and reasons short.',
-    '- No markdown. No explanation outside JSON.',
+    'Respond with ONLY valid JSON. No markdown, no explanation.',
   ].filter((line) => line !== '').join('\n');
 
   const modelText = await runToolJsonPrompt(sessionMeta, prompt);
-  const boardResult = parseJsonObject(modelText);
-  if (!boardResult || !Array.isArray(boardResult.columns) || !Array.isArray(boardResult.placements)) {
-    console.error(`[board-layout] Unexpected board layout output for ${sessionId.slice(0, 8)}: ${modelText.slice(0, 200)}`);
+  const nextTaskCard = normalizeSessionTaskCard(parseJsonObject(modelText));
+  if (!nextTaskCard) {
+    console.error(`[task-card] Unexpected task card output for ${sessionId.slice(0, 8)}: ${modelText.slice(0, 200)}`);
     return {
       ok: false,
       error: `Unexpected model output: ${modelText.slice(0, 200)}`,
@@ -662,122 +530,6 @@ async function runSessionBoardLayoutSuggestion(sessionMeta, _options = {}) {
 
   return {
     ok: true,
-    boardLayout: {
-      columns: boardResult.columns,
-      placements: boardResult.placements,
-    },
-  };
-}
-
-async function runSessionTaskBoardSuggestion(sessionMeta, _options = {}) {
-  const {
-    id: sessionId,
-    folder,
-    name,
-    group,
-    description,
-    currentHistory,
-    activeSessions,
-    existingTaskBoard,
-  } = sessionMeta;
-
-  const historyText = formatHistoryForPrompt(Array.isArray(currentHistory) ? currentHistory : []);
-  const sessionsText = formatActiveBoardSessionsForPrompt(activeSessions, sessionId);
-  if (!sessionsText.trim()) {
-    return {
-      ok: false,
-      skipped: 'no_sessions',
-    };
-  }
-
-  const prompt = [
-    'You are arranging the RemoteLab owner task board above sessions.',
-    'This task board is a derived UI lens. The durable truth remains sessions, but you cluster related sessions into stable tasks/workstreams.',
-    'Your job is to help the owner recover context quickly across projects and know what deserves attention before drilling into a task.',
-    'Important principles:',
-    '- The primary card unit is a task/workstream, not a project. Project is only a light label.',
-    '- Reuse an existing task when the current session clearly belongs to the same continuing effort.',
-    '- Create a new task only when the work is meaningfully different enough that the owner would want a separate card.',
-    '- Prefer stable task ids and stable columns. Reuse them when they still fit.',
-    '- Every active session must belong to exactly one task.',
-    '- A task may contain multiple sessions.',
-    '- Use the current session full history to understand the live topic. Other sessions only have metadata, so be conservative when merging unrelated work.',
-    '- Use a compact left-to-right board that makes attention and progress obvious at a glance.',
-    '- Prioritize context recovery and attention guidance over exhaustive detail.',
-    '- Outer board summaries should say where the task stands now, not just restate a title.',
-    '- Inner working summaries should capture goal, progress, blockers, and the likely next edge.',
-    '',
-    `Current anchor session folder: ${folder}`,
-    `Current anchor session name: ${name || '(unnamed)'}`,
-    normalizeSessionGroup(group || '') ? `Current anchor session group: ${normalizeSessionGroup(group || '')}` : '',
-    normalizeSessionDescription(description || '') ? `Current anchor session description: ${normalizeSessionDescription(description || '')}` : '',
-    '',
-    'Current anchor session full history:',
-    historyText || '(no history available)',
-    '',
-    'All active sessions metadata:',
-    sessionsText,
-    '',
-    formatExistingTaskBoardForPrompt(existingTaskBoard)
-      ? `Existing task board:\n${formatExistingTaskBoardForPrompt(existingTaskBoard)}`
-      : '',
-    '',
-    'Respond with ONLY valid JSON using exactly this shape:',
-    '{',
-    '  "columns": [',
-    '    { "key": "focus_now", "label": "Focus now", "order": 10, "description": "Optional short description" }',
-    '  ],',
-    '  "tasks": [',
-    '    {',
-    '      "id": "stable_task_id",',
-    '      "title": "Specific task title",',
-    '      "projectLabel": "Short project/domain label",',
-    '      "boardSummary": "1-2 sentence summary for the outer board",',
-    '      "workingSummary": "Short working-memory summary for the inner detail view",',
-    '      "nextAction": "One short next step",',
-    '      "priority": "high"',
-    '    }',
-    '  ],',
-    '  "assignments": [',
-    '    { "sessionId": "exact-session-id", "taskId": "stable_task_id" }',
-    '  ],',
-    '  "placements": [',
-    '    { "taskId": "stable_task_id", "columnKey": "focus_now", "order": 10, "priority": "high", "reason": "short reason" }',
-    '  ]',
-    '}',
-    'Rules for JSON output:',
-    '- Use exact session ids from the provided metadata.',
-    '- Include every active session exactly once in assignments.',
-    '- Include every returned task exactly once in placements.',
-    '- Use only "high", "medium", or "low" for priority.',
-    '- Use integer order values; lower order means earlier from left to right for columns and top to bottom for cards.',
-    '- Keep titles compact and stable. Keep summaries short but concrete.',
-    '- No markdown. No explanation outside JSON.',
-  ].filter((line) => line !== '').join('\n');
-
-  const modelText = await runToolJsonPrompt(sessionMeta, prompt);
-  const taskBoardResult = parseJsonObject(modelText);
-  if (
-    !taskBoardResult
-    || !Array.isArray(taskBoardResult.columns)
-    || !Array.isArray(taskBoardResult.tasks)
-    || !Array.isArray(taskBoardResult.assignments)
-    || !Array.isArray(taskBoardResult.placements)
-  ) {
-    console.error(`[task-board] Unexpected task board output for ${sessionId.slice(0, 8)}: ${modelText.slice(0, 200)}`);
-    return {
-      ok: false,
-      error: `Unexpected model output: ${modelText.slice(0, 200)}`,
-    };
-  }
-
-  return {
-    ok: true,
-    taskBoard: {
-      columns: taskBoardResult.columns,
-      tasks: taskBoardResult.tasks,
-      assignments: taskBoardResult.assignments,
-      placements: taskBoardResult.placements,
-    },
+    taskCard: nextTaskCard,
   };
 }

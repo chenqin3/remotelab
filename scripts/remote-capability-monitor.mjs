@@ -109,7 +109,7 @@ const SIGNALS = [
   {
     key: 'voice',
     score: 1,
-    reason: 'voice input or audio control',
+    reason: 'audio cleanup or spoken control',
     proposal: 'Voice briefings and spoken summaries for hands-busy control moments.',
     patterns: [
       /\bvoice\b/i,
@@ -937,8 +937,10 @@ async function submitDigestToRemoteLab(config, { runAt, firstRun, pendingInteres
     folder: expandHome(trimString(sessionConfig.folder) || trimString(remoteConfig.sessionFolder) || DEFAULT_REMOTELAB_SESSION_FOLDER),
     tool: trimString(sessionConfig.tool) || trimString(app.tool) || trimString(remoteConfig.tool) || 'codex',
     name: trimString(sessionConfig.name) || trimString(app.name) || 'Agent Radar',
-    appId,
-    appName: trimString(app.name),
+    sourceId: 'automation',
+    sourceName: 'Automation',
+    templateId: appId,
+    templateName: trimString(app.name),
     group: trimString(sessionConfig.group) || 'Automation',
     description: trimString(sessionConfig.description) || 'Scheduled scout for remote-control coding-agent capabilities and competitor changes.',
     systemPrompt: trimString(app.systemPrompt) || trimString(sessionConfig.systemPrompt),

@@ -29,6 +29,7 @@ function makeActivity(overrides = {}) {
     run: {
       state: 'idle',
       phase: null,
+      startedAt: null,
       runId: null,
       cancelRequested: false,
       ...overrides.run,
@@ -57,13 +58,6 @@ function makeSession(overrides = {}) {
     ...overrides,
   };
 }
-
-const boardLayout = {
-  columns: [
-    { key: 'focus_now', label: 'Focus now', order: 10, description: 'Highest attention' },
-    { key: 'shared_tracks', label: 'Shared tracks', order: 20, description: 'Grouped active work' },
-  ],
-};
 
 const runningSession = makeSession({
   activity: makeActivity({
@@ -109,66 +103,162 @@ const renameFailedStatus = model.getSessionStatusSummary(renameFailedSession);
 assert.equal(renameFailedStatus.primary.key, 'rename-failed');
 assert.equal(renameFailedStatus.primary.title, 'rename crashed');
 
-assert.equal(
-  JSON.stringify(Array.from(model.getBoardColumns(boardLayout), (column) => column.key)),
-  JSON.stringify(['focus_now', 'shared_tracks']),
-  'board columns should come from the model-defined layout in left-to-right order',
-);
-
-const fallbackBoardColumn = model.getSessionBoardColumn(makeSession(), null, []);
-assert.equal(fallbackBoardColumn.key, 'unassigned');
-
-const focusBoardColumn = model.getSessionBoardColumn(
-  makeSession({
-    board: {
-      columnKey: 'focus_now',
-      columnLabel: 'Focus now',
-      columnOrder: 10,
-      order: 20,
-      priority: 'high',
-    },
-  }),
-  boardLayout,
-);
-assert.equal(focusBoardColumn.key, 'focus_now');
-
 assert.equal(model.normalizeSessionWorkflowPriority('P1'), 'high');
 assert.equal(model.normalizeSessionWorkflowPriority('normal'), 'medium');
 assert.equal(model.normalizeSessionWorkflowPriority('later'), 'low');
 
-const explicitHighPriority = model.getSessionBoardPriority(
-  makeSession({ board: { priority: 'urgent' } }),
+assert.equal(
+  JSON.stringify(model.getWorkflowStatusInfo('waiting-user')),
+  JSON.stringify({
+    key: 'waiting_user',
+    label: 'waiting',
+    className: 'status-waiting-user',
+    dotClass: '',
+    itemClass: '',
+    title: 'Waiting on user input',
+  }),
+  'workflow status info should be normalized from the canonical workflow-state model',
 );
+assert.equal(
+  model.getWorkflowStatusInfo('actively running'),
+  null,
+  'unknown workflow states should not synthesize fake status badges',
+);
+
+const explicitHighPriority = model.getSessionWorkflowPriorityInfo(makeSession({ workflowPriority: 'urgent' }));
 assert.equal(explicitHighPriority.key, 'high');
 assert.equal(explicitHighPriority.rank, 3);
 
-const workflowPriorityFallback = model.getSessionBoardPriority(
-  makeSession({ workflowPriority: 'done-later', board: {} }),
+const workflowPriorityFallback = model.getSessionWorkflowPriorityInfo(
+  makeSession({ workflowPriority: 'done-later' }),
 );
 assert.equal(workflowPriorityFallback.key, 'medium', 'unknown priority strings should fall back to medium attention');
 
+const unreadDoneSession = makeSession({
+  workflowState: 'done',
+  lastEventAt: '2026-03-14T13:00:00.000Z',
+  lastAssistantMessageAt: '2026-03-14T13:00:00.000Z',
+  lastReviewedAt: '2026-03-14T12:00:00.000Z',
+});
+assert.equal(model.hasSessionUnreadUpdate(unreadDoneSession), true, 'idle sessions updated after review should be marked unread');
+assert.equal(model.getSessionReviewStatusInfo(unreadDoneSession)?.key, 'unread', 'unread sessions should expose a dedicated review badge');
+
+const userOnlyUpdateSession = makeSession({
+  workflowState: 'done',
+  lastEventAt: '2026-03-14T13:00:00.000Z',
+  lastAssistantMessageAt: '2026-03-14T11:00:00.000Z',
+  lastReviewedAt: '2026-03-14T12:00:00.000Z',
+});
+assert.equal(
+  model.hasSessionUnreadUpdate(userOnlyUpdateSession),
+  false,
+  'new user messages or bookkeeping updates should not mark the session unread without a newer assistant reply',
+);
+
+const completeAndReviewed = makeSession({
+  workflowState: 'done',
+  lastEventAt: '2026-03-14T13:00:00.000Z',
+  lastAssistantMessageAt: '2026-03-14T13:00:00.000Z',
+  lastReviewedAt: '2026-03-14T13:00:00.000Z',
+});
+assert.equal(model.isSessionCompleteAndReviewed(completeAndReviewed), true, 'completed sessions with no unseen updates should be de-emphasized');
+
+const runningUnreadCandidate = makeSession({
+  lastEventAt: '2026-03-14T13:00:00.000Z',
+  lastAssistantMessageAt: '2026-03-14T13:00:00.000Z',
+  lastReviewedAt: '2026-03-14T12:00:00.000Z',
+  activity: makeActivity({
+    run: {
+      state: 'running',
+      phase: 'running',
+      startedAt: '2026-03-14T11:30:00.000Z',
+      runId: 'run-review-1',
+    },
+  }),
+});
+assert.equal(model.hasSessionUnreadUpdate(runningUnreadCandidate), false, 'running sessions should not constantly become unread while streaming');
+
 assert.ok(
-  model.compareBoardSessions(
-    makeSession({ board: { order: 10, priority: 'low' }, updatedAt: '2026-03-14T12:00:00.000Z' }),
-    makeSession({ board: { order: 20, priority: 'high' }, updatedAt: '2026-03-14T13:00:00.000Z' }),
+  model.compareSessionListSessions(
+    makeSession({ workflowPriority: 'high', updatedAt: '2026-03-14T12:00:00.000Z' }),
+    makeSession({ workflowPriority: 'low', updatedAt: '2026-03-14T13:00:00.000Z' }),
   ) < 0,
-  'explicit board order should sort sessions before priority and recency',
+  'higher derived priority should sort sessions before lower priority',
 );
 
 assert.ok(
-  model.compareBoardSessions(
-    makeSession({ board: { priority: 'high' }, updatedAt: '2026-03-14T12:00:00.000Z' }),
-    makeSession({ board: { priority: 'low' }, updatedAt: '2026-03-14T13:00:00.000Z' }),
+  model.compareSessionListSessions(
+    makeSession({ pinned: true, workflowPriority: 'medium', updatedAt: '2026-03-14T12:00:00.000Z' }),
+    makeSession({ workflowPriority: 'medium', updatedAt: '2026-03-14T13:00:00.000Z' }),
   ) < 0,
-  'higher board priority should sort before lower board priority when explicit order ties',
+  'pinned sessions should break ties before recency when priority ties',
 );
 
 assert.ok(
-  model.compareBoardSessions(
-    makeSession({ board: { priority: 'medium' }, pinned: true, updatedAt: '2026-03-14T12:00:00.000Z' }),
-    makeSession({ board: { priority: 'medium' }, updatedAt: '2026-03-14T13:00:00.000Z' }),
+  model.compareSessionListSessions(
+    makeSession({ workflowPriority: 'medium', updatedAt: '2026-03-14T12:00:00.000Z' }),
+    makeSession({ workflowPriority: 'medium', updatedAt: '2026-03-14T13:00:00.000Z' }),
+  ) > 0,
+  'more recent sessions should sort first when priority and pin state tie',
+);
+
+assert.ok(
+  model.compareSessionListSessions(
+    makeSession({ sidebarOrder: 1, updatedAt: '2026-03-14T12:00:00.000Z' }),
+    makeSession({ sidebarOrder: 3, updatedAt: '2026-03-14T13:00:00.000Z' }),
   ) < 0,
-  'pinned sessions should break ties inside a board column',
+  'lower explicit sidebar order should sort sessions first when both sessions are organized',
+);
+
+assert.ok(
+  model.compareSessionListSessions(
+    makeSession({
+      workflowState: 'done',
+      lastEventAt: '2026-03-14T13:00:00.000Z',
+      lastAssistantMessageAt: '2026-03-14T13:00:00.000Z',
+      lastReviewedAt: '2026-03-14T12:00:00.000Z',
+    }),
+    makeSession({
+      lastEventAt: '2026-03-14T13:30:00.000Z',
+      activity: makeActivity({
+        run: {
+          state: 'running',
+          phase: 'running',
+          startedAt: '2026-03-14T11:00:00.000Z',
+          runId: 'run-2',
+        },
+      }),
+    }),
+  ) < 0,
+  'unread completed work should sort ahead of currently running sessions',
+);
+
+assert.ok(
+  model.compareSessionListSessions(
+    makeSession({
+      lastEventAt: '2026-03-14T13:30:00.000Z',
+      activity: makeActivity({
+        run: {
+          state: 'running',
+          phase: 'running',
+          startedAt: '2026-03-14T09:00:00.000Z',
+          runId: 'run-older',
+        },
+      }),
+    }),
+    makeSession({
+      lastEventAt: '2026-03-14T11:15:00.000Z',
+      activity: makeActivity({
+        run: {
+          state: 'running',
+          phase: 'running',
+          startedAt: '2026-03-14T10:00:00.000Z',
+          runId: 'run-newer',
+        },
+      }),
+    }),
+  ) > 0,
+  'running-session ordering should stay anchored to run start time instead of the latest streamed token time',
 );
 
 const toolFallbackStatus = model.getSessionStatusSummary(

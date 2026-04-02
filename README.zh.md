@@ -2,40 +2,123 @@
 
 [English](README.md) | 中文
 
-用手机浏览器控制运行在你自己 Mac 或 Linux 机器上的 AI worker。
+**让普通人也能把重复数字工作交给 AI 的跨端工作台。**
 
-你可以用手机浏览器去控制 CodeX（`codex`）、Claude Code、Cline 以及兼容的本地工具。RemoteLab 不是终端模拟器，也不是移动 IDE；它更像一个持久化的 chat/control plane，会把 session、run 和历史状态落到磁盘上。
+RemoteLab 的目标，不是只服务已经很会用 AI 的少数人，而是把 AI 的自动化能力带给更多普通用户，尤其是那些每天有大量重复数字工作、却没有研发自动化背景的人。
 
-![Chat UI](docs/demo.gif)
+它并不执着于用户到底从手机、平板还是桌面端进入。端只是入口，真正重要的是：让用户能把一个模糊但反复出现的问题、样例文件或截图交给 AI，由 AI 先帮忙把问题想清楚，再让 `codex`、`claude` 和兼容的本地工具在真实机器上把活做掉。
 
-> 当前基线：`v0.2` —— 以文件系统为后盾的 HTTP 控制面、detached runners、很薄的 WebSocket invalidation，以及无构建步骤的移动端 UI。
+![RemoteLab 跨端演示](docs/readme-multisurface-demo.png)
+
+> 当前基线：`v0.3` —— owner-first 的 session 运行时、落盘的持久历史、可替换的 executor adapter、基于 App 的 workflow packaging，以及同时兼容手机和桌面的无构建 Web UI。
+
+> 同一套系统可以从桌面、手机，以及飞书 / 邮件这类接入面进入。
+
+## 快速安装
+
+如果上面的 demo 已经说明白了，那就别往下看了。直接在部署机器上开一个新的终端，启动 Codex、Claude Code 或其他 coding agent，然后把下面这段 prompt 粘贴进去：
+
+```text
+我想在这台机器上配置 RemoteLab，这样我就能从不同设备把重复数字工作交给 AI，并让它在真实机器上完成自动化。
+
+网络模式：[cloudflare | tailscale]
+
+# Cloudflare 模式：
+我的域名：[YOUR_DOMAIN]
+我想用的子域名：[SUBDOMAIN]
+
+# Tailscale 模式：
+（无需额外配置——宿主机和我想使用的客户端设备都已安装 Tailscale，并在同一个 tailnet 中。）
+
+请把 `https://raw.githubusercontent.com/Ninglo/remotelab/main/docs/setup.md` 当作配置契约和唯一真相来源。
+不要假设这个仓库已经提前 clone 到本地。如果 `~/code/remotelab` 还不存在，请你先读取那份契约，再自行 clone `https://github.com/Ninglo/remotelab.git`，然后继续完成安装。
+后续流程都留在这个对话里。
+开始执行前，请先用一条消息把缺少的上下文一次性问全，让我集中回复一次。
+能自动完成的步骤请直接做。
+我回复后，请持续自主执行；只在真的遇到 [HUMAN] 步骤、授权确认或最终完成时停下来。
+停下来时，请明确告诉我具体要做什么，以及我做完后你会怎么验证。
+```
+
+如果你想先看更完整的说明，可以跳到 [安装细节](#安装细节) 或直接打开 `docs/setup.md`。
 
 ---
 
 ## 给人类看的部分
 
+### 愿景
+
+如果说得更直接一点，RemoteLab 是一个面向普通人的 AI 自动化工作台：它优先服务那些有重复数字工作、却还没有把 AI 真正用进日常流程的人。
+
+我们希望用户不需要先理解模型、密钥、部署、机器或运维这些细节；理想状态下，用户只要打开一个专属链接，就能直接进入一个已经可工作的 AI 环境。
+
+它的第一阶段目标也很具体：让用户花很短时间，就能把一个原本每周都要做几小时的琐碎工作交给 AI，例如数据整理、简单分析、报表生成、文件批处理、导出导入、通知触发这类事情；现阶段先把本地运行、本地 skill 复用和开箱即用打磨扎实，不预设云端分发或 skill 上下行流程。
+
+### 基础判断
+
+- 最值得解决的问题，不是鼓励用户同时开无数个 session，而是先找到那些确实值得自动化的重复工作。
+- 目标用户默认不是 AI-native，也不是天生会写 prompt 的产品经理；AI 需要先帮他们把问题澄清、把输入要齐、把方案设计出来。
+- 首屏不能只是一个空的 session list。新用户需要一个默认的 `Welcome App`：先用很短的话说明 RemoteLab 能做什么，再收集用户的角色背景和重复工作痛点，把他们引导到第一个具体 automation 上。
+- 模型接入、机器、权限、连接与运维复杂度应该尽量封装在服务内部；普通用户面对的应该是一个开箱即用的入口，而不是一套需要先理解和配置的技术栈。
+- 最好的切入点是简单、明确、回报快的数字工作：数据整理、分析、文件处理、报表、通知、脚本化重复操作。
+- 手机 + 桌面 + 真机执行是组合优势：用户可以随手发上下文，AI 在真实机器上做重活，结果和审批再回到最方便的设备上。
+- `Session`、`App`、并发和分发仍然重要，但它们更像能力层或后续放大的方向，不应该压过首期价值验证。
+
 ### RemoteLab 是什么
 
-RemoteLab 是一个**面向手机浏览器的 AI worker 控制台**，AI 实际运行在你自己的 Mac 或 Linux 机器上。
+- 一个运行在真实机器之上的 AI 自动化工作台
+- 一个帮助用户把模糊问题澄清成可执行方案的 AI 协作入口
+- 一个尽量把模型、机器、权限与运维复杂度封装在服务端的低门槛 AI 服务
+- 一个让手机端发起、桌面端继续、AI 在本机执行的跨端控制面
+- 一个帮助人类在长任务中恢复上下文、而不是反复重讲需求的持久化工作线程系统
+- 一个可以把验证过的自动化 workflow 封装成可复用 `App` 的 packaging layer
 
-它不是终端模拟器，不是移动 IDE，也不是通用多用户聊天 SaaS。当前更准确的产品模型是：
+### RemoteLab 不是什么
+
+- 终端模拟器
+- 传统的 editor-first IDE
+- 只服务 AI 专家的“并发 session 驾驶舱”
+- 一个默认假设用户已经把需求拆解得非常清楚的 prompt playground
+- 通用多用户聊天 SaaS
+- 一个默认假设远端用户能直接浏览宿主机、按本地路径取结果的产品
+- 一套试图在单任务执行层面正面超越 `codex` / `claude` 的闭环执行栈
+
+### 两条核心产品线
+
+1. **先帮用户解决重复数字工作。** RemoteLab 要能接住一个模糊但反复出现的任务，帮用户澄清输入、输出和约束，然后尽快把它变成一个能稳定省时间的自动化流程。
+2. **再把被验证的 workflow 包装和复用。** 当某个自动化真的帮用户省下时间后，再把它沉淀成 `App`、模板或其他可复用入口，逐步扩展到同一个人或相邻人群的类似问题。
+
+### 产品语法
+
+当前产品模型刻意保持简单：
 
 - `Session` —— 持久化的工作线程
-- `Run` —— 挂在某个 `Session` 下面的一次执行
-- `App` —— 新建会话时复用的模板 / 策略
-- `Share snapshot` —— 某个会话的不可变只读导出
+- `Run` —— 会话内部的一次执行尝试
+- `App` —— 启动会话用的可复用 workflow / policy package
+- `Share snapshot` —— 不可变的只读会话导出
 
-现在最重要的架构假设是：
+这些模型背后的架构假设是：
 
-- HTTP 才是规范状态通路，WebSocket 只负责提示“有东西变了”
-- 浏览器是控制面，不是系统记录本身
-- 运行时进程可以随时丢弃和重启，真正持久的是磁盘状态
-- 产品默认以单一 owner 为中心，visitor 访问通过 App 做范围约束
-- 前端保持轻量、移动优先、无构建步骤
+- HTTP 是规范状态路径，WebSocket 只负责提示“有东西变了”
+- 浏览器是控制面，不是系统事实来源
+- 运行时进程可以丢，持久状态必须落在磁盘上
+- 产品默认单 owner，visitor 访问通过 `Apps` 进行 scope 控制
+- 前端保持轻量、无框架，并兼容不同端的使用方式
+
+### 为什么这个边界重要
+
+RemoteLab 在几个点上是刻意有立场的：
+
+- **先帮用户把问题讲明白，再执行。** RemoteLab 不应假设用户本身已经会像 AI 产品经理一样派活；AI 需要承担一部分问题澄清与方案设计责任。
+- **通过用户可达的界面交付，而不是甩本地路径。** AI 可以操作这台机器，但用户协作面应该是 RemoteLab 和显式暴露的产品界面；如果结果只存在于宿主机本地，还不算完成交付。
+- **不重造执行器这一层。** RemoteLab 不应该把主要精力花在优化单任务 Agent 内部实现细节上。
+- **强调上下文恢复，不堆原始日志。** 比起终端连续性，durable session 更重要。
+- **强调 workflow packaging，不只是分享 prompt。** `App` 不是一段复制粘贴文本，而是一种可复用的工作形态。
+- **接入最强工具，并保持可替换。** 它更像一层稳定抽象，让更强执行器出现时可以被快速接入，而不是把自己做成重闭环 runtime。
 
 ### 你现在可以做什么
 
-- 用手机发消息，让 agent 在真实机器上执行
+- 用手机或桌面端发消息，让 agent 在真实机器上执行
+- 在 workflow 产出结果文件时，直接在会话里下载它们，而不是去宿主机上找路径
 - 浏览器断开后依然保留持久化历史
 - 在控制面重启后恢复长时间运行的工作
 - 让 agent 自动生成会话标题和侧边栏分组
@@ -46,14 +129,16 @@ RemoteLab 是一个**面向手机浏览器的 AI worker 控制台**，AI 实际�
 
 ### Provider 说明
 
-- RemoteLab 现在把 `CodeX`（`codex`）作为默认内置工具，并放到选择器最前面。
-- 主要原因是策略边界更清晰：对于这种自托管控制面，API key / 本地 CLI 风格的集成通常比基于消费级登录态的远程封装更稳妥。
-- `Claude Code` 依然可以在 RemoteLab 里使用；而那些借助 Claude 风格本地 CLI 去连其他后端的方案，则取决于你实际使用的提供商条款。
+- RemoteLab 现在把 `Codex`（`codex`）作为默认内置工具，并放到选择器最前面。
+- 这并不意味着“执行器选择本身就是产品”。恰恰相反：RemoteLab 应该保持 adapter-first，把当前最强的本地执行器接进来。
+- 对这种自托管控制面来说，API key / 本地 CLI 风格的集成通常比基于消费级登录态的远程封装更稳妥。
+- `Claude Code` 依然可以在 RemoteLab 里使用；其他兼容的本地工具也可以接入，前提是它们的认证方式和服务条款适合你的实际场景。
+- 长期目标是 executor portability，而不是绑定某一个闭环 runtime。
 - 实际风险通常来自底层提供商的认证方式和服务条款，而不只是某个 CLI 的名字本身。是否接入、是否继续用，请你自行判断。
 
-### 5 分钟配置完成——直接交给 AI
+### 安装细节
 
-最快的方式仍然是：把一段 setup prompt 粘贴给部署机器上的 CodeX、Claude Code 或其他靠谱的 coding agent。它可以自动完成绝大多数步骤，只会在 Cloudflare 登录这类真正需要人工参与的地方停下来（仅当你选择 Cloudflare 模式时）。
+最快的方式仍然是：把一段 setup prompt 粘贴给部署机器上的 Codex、Claude Code 或其他靠谱的 coding agent。它可以自动完成绝大多数步骤，只会在 Cloudflare 登录这类真正需要人工参与的地方停下来（仅当你选择 Cloudflare 模式时）。
 
 这个仓库里的配置类和功能接入类文档都按同一个原则来写：人只需要把 prompt 发给自己的 AI agent，Agent 会尽量在最开始一轮把需要的上下文都问清楚，然后后续流程都留在那段对话里，只有明确标记为 `[HUMAN]` 的步骤才需要人离开对话手工处理。
 
@@ -65,12 +150,12 @@ RemoteLab 是一个**面向手机浏览器的 AI worker 控制台**，AI 实际�
 - 至少安装了一个 AI 工具（`codex`、`claude`、`cline` 或兼容的本地工具）
 - **网络**（二选一）：
   - **Cloudflare Tunnel**：域名已接入 Cloudflare（[免费账号](https://cloudflare.com)，域名约 ¥10–90/年，可从 Namecheap 或 Porkbun 购买）
-  - **Tailscale**：[个人使用免费](https://tailscale.com)——手机和开发机都安装 Tailscale 并加入同一个 tailnet，无需域名
+  - **Tailscale**：[个人使用免费](https://tailscale.com)——宿主机和你想使用的各个客户端设备都安装 Tailscale 并加入同一个 tailnet，无需域名
 
-**把这段 prompt 粘贴到 CodeX 或其他 coding agent：**
+**在宿主机开一个新的终端，启动 Codex 或其他 coding agent，然后粘贴这段 prompt：**
 
 ```text
-我想在这台机器上配置 RemoteLab，这样我就能用手机远程控制 AI 编程工具了。
+我想在这台机器上配置 RemoteLab，这样我就能从不同设备把重复数字工作交给 AI，并让它在真实机器上完成自动化。
 
 网络模式：[cloudflare | tailscale]
 
@@ -79,10 +164,10 @@ RemoteLab 是一个**面向手机浏览器的 AI worker 控制台**，AI 实际�
 我想用的子域名：[SUBDOMAIN]
 
 # Tailscale 模式：
-（无需额外配置——手机和开发机都已安装 Tailscale 并在同一个 tailnet 中。）
+（无需额外配置——宿主机和我想使用的客户端设备都已安装 Tailscale，并在同一个 tailnet 中。）
 
-请按照本仓库 docs/setup.md 中的完整安装指南一步步来。
-把 docs/setup.md 当作配置契约，而不是让我手工抄步骤。
+请把 `https://raw.githubusercontent.com/Ninglo/remotelab/main/docs/setup.md` 当作配置契约和唯一真相来源。
+不要假设这个仓库已经提前 clone 到本地。如果 `~/code/remotelab` 还不存在，请你先读取那份契约，再自行 clone `https://github.com/Ninglo/remotelab.git`，然后继续完成安装。
 后续流程都留在这个对话里。
 开始执行前，请先用一条消息把缺少的上下文一次性问全，让我集中回复一次。
 能自动完成的步骤请直接做。
@@ -94,13 +179,13 @@ RemoteLab 是一个**面向手机浏览器的 AI worker 控制台**，AI 实际�
 
 ### 配置完成后你会得到什么
 
-在手机上打开你的 RemoteLab 地址：
+在你想使用的设备上打开 RemoteLab 地址：
 - **Cloudflare**：`https://[subdomain].[domain]/?token=YOUR_TOKEN`
 - **Tailscale**：`http://[hostname].[tailnet].ts.net:7690/?token=YOUR_TOKEN`
 
 ![Dashboard](docs/new-dashboard.png)
 
-- 新建一个本地 AI 工具会话，默认优先使用 CodeX
+- 新建一个本地 AI 工具会话，默认优先使用 Codex
 - 默认从 `~` 开始，也可以让 agent 切到其他仓库路径
 - 发送消息时，界面会在后台不断重新拉取规范 HTTP 状态
 - 关掉浏览器后再回来，不会丢失会话线程
@@ -109,7 +194,7 @@ RemoteLab 是一个**面向手机浏览器的 AI worker 控制台**，AI 实际�
 
 ### 日常使用
 
-配置完成后，服务可以在开机时自动启动（macOS LaunchAgent / Linux systemd）。你平时只需要在手机上打开网址。
+配置完成后，服务可以在开机时自动启动（macOS LaunchAgent / Linux systemd）。你平时只需要在手机或桌面端打开网址。
 
 ```bash
 remotelab start
@@ -139,7 +224,7 @@ RemoteLab 当前的落地架构已经稳定在：一个主 chat 控制面、deta
 | `chat-server.mjs` | `7690` | 生产可用的主 chat / 控制面 |
 
 ```
-手机浏览器                             手机浏览器
+浏览器 / 客户端入口                    浏览器 / 客户端入口
    │                                      │
    ▼                                      ▼
 Cloudflare Tunnel                    Tailscale (VPN)
@@ -176,11 +261,42 @@ remotelab setup                运行交互式配置向导
 remotelab start                启动所有服务
 remotelab stop                 停止所有服务
 remotelab restart [service]    重启：chat | tunnel | all
+remotelab guest-instance       创建带独立 config + memory 的访客实例
 remotelab chat                 前台运行 chat server（调试用）
 remotelab generate-token       生成新的访问 token
 remotelab set-password         设置用户名和密码登录
 remotelab --help               显示帮助
 ```
+
+如果要把试用用户开通流程固定下来，默认优先用 `remotelab guest-instance create-trial`。它会自动选择下一个标准的 `trialN` 名称、分配安全端口、写好 Cloudflare hostname / tunnel ingress，并在 mailbox worker 已配置时顺手同步这个实例的收件地址。只有在你明确想要自定义实例名时，再用 `remotelab guest-instance create <name>`。如果 agent mailbox 已初始化，`create`、`create-trial` 和 `show` 都会直接打印这个实例对应的默认收件地址，比如 `rowan+trial4@example.com` 或 `trial4@example.com`；具体格式取决于 mailbox identity 的 `instanceAddressMode`。当 Cloudflare mailbox worker 已配置好时，创建流程也会自动尝试同步 Email Routing，这样每个新实例默认都会得到一个可用的对外收件地址；只有你明确想跳过这一步时，才传 `--no-mailbox-sync`。
+
+日常运维尽量只记这几条稳定命令，不要再靠临时翻实现：
+
+```text
+remotelab guest-instance create-trial      # 创建下一个标准 trial 实例
+remotelab guest-instance links             # 打印所有 guest 实例的带 token 分享链接
+remotelab guest-instance links trial24     # 打印单个实例的带 token 分享链接
+remotelab guest-instance links --check     # 在链接之外顺手探测当前本地/公网可达性
+remotelab guest-instance converge --all    # 把所有 guest 实例收敛到当前源码树
+```
+
+如果你还维护了一个按路径分流的大陆入口，比如 `https://jojotry.nat100.top/<instance>/`，可以把共享前缀写进 `~/.config/remotelab/guest-instance-defaults.json`：
+
+```json
+{
+  "mainlandBaseUrl": "https://jojotry.nat100.top"
+}
+```
+
+配置好之后，`remotelab guest-instance create`、`create-trial`、`show` 和 `links` 都会自动打印常规公网链接以及大陆入口链接。需要一次性看全量实例入口时，优先用 `links`，不用再一个个查。为了避免这条路径代理只存在于家目录里的临时脚本，仓库里现在也收编了 `scripts/natapp-dual-proxy.mjs`，可以直接把大陆桥接服务的 launch agent 指向它。
+
+现在这条大陆桥统一走 prefix-only：所有产品入口都放在 `https://<mainland-base>/<name>/` 下，包括 owner 主服务（默认 `https://<mainland-base>/owner/`，本机端口 `7690`）。裸根路径只保留成一个中性的路由索引页，不再偷偷映射到某个实例，避免把已经在用的入口静默切走。想改主服务这条命名前缀时，用 `NATAPP_MAINLAND_SERVICE_NAME` / `NATAPP_MAINLAND_SERVICE_PORT`；旧的 `NATAPP_OWNER_ROUTE_PREFIX` / `NATAPP_OWNER_UPSTREAM_PORT` 仍然兼容。路由原则和这次清理背景见 [docs/mainland-routing.md](docs/mainland-routing.md)。
+
+如果机器上还留着早期那种按实例复制出来的 runtime（例如 `remotelab-trial-runtime`），可以运行 `remotelab guest-instance converge <name>` 或 `remotelab guest-instance converge --all`。它会保持原来的端口、域名、登录信息、config 和 memory 目录不变，只把 launch agent 的代码入口切回当前的 `~/code/remotelab`，这样以后代码更新就能统一落到所有实例上，而不用改用户手里的链接。
+
+完成收敛后，这些共享代码树的 guest runtime 会在各自重启后直接吃到当前源码版本：外部链接保持不变，实例自己的状态、资源、config 和 memory 仍然继续隔离，但不再额外经过一层 release snapshot。
+
+如果你希望每个 guest instance 都有一个对外可用的收件地址，优先做法应该是把 Cloudflare Email Routing 配成 catch-all -> Email Worker，而不是给每个实例单独建邮箱账号。`node scripts/agent-mail-cloudflare-routing.mjs status` 会打印期望的路由形态，`probe --address <email>` 可以直接验证像 `trial6@example.com` 这样的地址当前在 SMTP 层是否会被接受。
 
 ## 配置项
 
@@ -190,8 +306,13 @@ remotelab --help               显示帮助
 | `CHAT_BIND_HOST` | `127.0.0.1` | Chat server 监听地址（`127.0.0.1` 用于 Cloudflare / 仅本机访问，`0.0.0.0` 用于 Tailscale 或局域网访问） |
 | `SESSION_EXPIRY` | `86400000` | Cookie 有效期（毫秒，24h） |
 | `SECURE_COOKIES` | `1` | Tailscale 或本地 HTTP 访问时设为 `0`（无 HTTPS） |
+| `REMOTELAB_INSTANCE_ROOT` | 未设置 | 可选的额外实例数据根目录；设置后默认使用 `<root>/config` + `<root>/memory` |
+| `REMOTELAB_CONFIG_DIR` | `~/.config/remotelab` | 可选的运行时数据/配置目录覆盖，包含 auth、sessions、runs、apps、push、provider runtime home |
+| `REMOTELAB_MEMORY_DIR` | `~/.remotelab/memory` | 可选的用户 memory 目录覆盖，供 pointer-first 启动使用 |
 
 ## 常用文件位置
+
+下面这些是未设置实例覆盖变量时的默认路径。
 
 | 路径 | 内容 |
 |------|------|
@@ -219,6 +340,12 @@ remotelab --help               显示帮助
 - 默认服务只绑定 `127.0.0.1`，不直接暴露到公网；如需局域网访问，设置 `CHAT_BIND_HOST=0.0.0.0`
 - 分享快照是只读的，并与 owner 聊天面隔离
 - CSP 头使用基于 nonce 的脚本白名单
+
+## 手动起第二实例
+
+- `scripts/chat-instance.sh` 现在除了旧的 `--home` 模式，也支持 `--instance-root`、`--config-dir`、`--memory-dir`。
+- 如果你想让第二实例继续复用当前机器的 provider 登录状态、但把 RemoteLab 自己的数据和 memory 完全隔离，优先用 `--instance-root`。
+- 示例：`scripts/chat-instance.sh start --port 7692 --name companion --instance-root ~/.remotelab/instances/companion --secure-cookies 1`
 
 ## 故障排查
 

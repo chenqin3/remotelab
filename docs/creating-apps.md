@@ -13,10 +13,14 @@ When someone opens your App link:
 
 The visitor doesn't need to know anything about prompts, tools, or configuration. They just talk.
 
+They also do not get general access to the host machine. If an App needs to hand back files or artifacts, design the workflow so the result is delivered through chat attachments, a share link, email, or another explicit user-reachable channel instead of telling the visitor to inspect a local path on the computer.
+A good visitor welcome message should make that contract obvious up front: the host machine is only where the work runs, finishing work on the machine is not the same as the visitor receiving the result, and any deliverable should come back through a reachable download/export/share path.
+
 ## How to Create an App
 
-RemoteLab now ships two built-in App starting points out of the box:
+RemoteLab now ships three built-in App starting points out of the box:
 
+- **Welcome** — the default guided intake surface for non-expert users; it nudges them to drop in messy materials first, keeps a hidden task card plus durable context across turns, and takes responsibility for shaping the task into a workable project when needed
 - **Basic Chat** — the default owner-side app for normal RemoteLab conversations; this is the baseline app layer for everyday sessions
 - **Create App** — a built-in app-building assistant; the sidebar `+ New App` shortcut simply creates a normal owner session under this app so the AI can turn a workflow/SOP into a finished App and share link
 
@@ -69,11 +73,12 @@ In any regular session, you can say:
 
 ## Tips for Good Apps
 
-1. **Welcome message should be actionable** — tell the visitor exactly what to do first
+1. **Welcome message should be actionable and set the delivery contract** — tell the visitor exactly what to do first, where results will show up, and avoid implying they should inspect the host machine
 2. **System instructions should be specific** — "correct grammar gently" is better than "be helpful"
 3. **Treat saved templates as snapshots** — if you reuse a session as a template, refresh it when the underlying project context changes a lot
 4. **Test it yourself** — click the share link in a private/incognito window before sharing
 5. **Keep it focused** — one App = one workflow. Don't try to make a Swiss army knife
+6. **Design the handoff path up front** — if the App produces files, reports, or exports, make sure the user can receive them through the product surface instead of being told to hunt through the host machine
 
 ## Technical Details (for developers)
 

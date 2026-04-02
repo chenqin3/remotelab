@@ -22,7 +22,12 @@ Current examples:
 - `current/core-domain-refactor-todo.md`
 - `current/core-domain-session-prompts.md`
 - `current/memory-activation-architecture.md`
+- `current/model-sovereign-control-architecture.md`
+- `current/session-control-state-phase1.md`
+- `current/product-mainline.md`
+- `current/knowledge-layers-and-connectors.md`
 - `current/self-hosting-dev-restarts.md`
+- `current/user-feedback-log.md`
 
 ### `directional/`
 
@@ -36,6 +41,7 @@ Current examples:
 - `directional/provider-architecture.md`
 - `directional/ai-driven-interaction.md`
 - `directional/autonomous-execution.md`
+- `directional/single-source-transcript-architecture.md`
 
 ### `archive/`
 

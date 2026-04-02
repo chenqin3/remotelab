@@ -7,7 +7,7 @@ import vm from 'vm';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = dirname(__dirname);
-const uiSource = readFileSync(join(repoRoot, 'static', 'chat', 'ui.js'), 'utf8');
+const sessionSurfaceUiSource = readFileSync(join(repoRoot, 'static', 'chat', 'session-surface-ui.js'), 'utf8');
 
 function extractFunctionSource(source, functionName) {
   const marker = `function ${functionName}`;
@@ -43,20 +43,32 @@ function extractFunctionSource(source, functionName) {
   throw new Error(`Unable to extract ${functionName}`);
 }
 
-const renderSessionMessageCountSource = extractFunctionSource(uiSource, 'renderSessionMessageCount');
-const buildSessionMetaPartsSource = extractFunctionSource(uiSource, 'buildSessionMetaParts');
+const renderSessionMessageCountSource = extractFunctionSource(sessionSurfaceUiSource, 'renderSessionMessageCount');
+const buildSessionMetaPartsSource = extractFunctionSource(sessionSurfaceUiSource, 'buildSessionMetaParts');
 
 const state = { scopeCalls: 0, statusCalls: 0 };
 const context = {
   console,
+  t(key, vars = {}) {
+    if (key === 'session.messagesTitle') return 'Messages in this session';
+    if (key === 'session.messages') return `${vars.count} msg${vars.suffix || ''}`;
+    return key;
+  },
+  esc(value) {
+    return String(value || '');
+  },
   renderSessionScopeContext() {
     state.scopeCalls += 1;
     return ['<span>scope</span>'];
+  },
+  getSessionReviewStatusInfo() {
+    return null;
   },
   getSessionStatusSummary() {
     return { primary: { key: 'running', label: 'running' } };
   },
   renderSessionStatusHtml(statusInfo) {
+    if (!statusInfo?.label) return '';
     state.statusCalls += 1;
     return `<span>${statusInfo.label}</span>`;
   },
@@ -65,7 +77,7 @@ context.globalThis = context;
 vm.runInNewContext(
   `${renderSessionMessageCountSource}\n${buildSessionMetaPartsSource}\nglobalThis.renderSessionMessageCount = renderSessionMessageCount;\nglobalThis.buildSessionMetaParts = buildSessionMetaParts;`,
   context,
-  { filename: 'static/chat/ui.js' },
+  { filename: 'static/chat/session-surface-ui.js' },
 );
 
 assert.equal(
@@ -78,10 +90,10 @@ const parts = context.buildSessionMetaParts({ messageCount: 5 });
 assert.equal(
   JSON.stringify(parts),
   JSON.stringify([
-    '<span class="session-item-count" title="Messages in this session">5 msgs</span>',
     '<span>running</span>',
+    '<span class="session-item-count" title="Messages in this session">5 msgs</span>',
   ]),
-  'session list metadata should be limited to count plus live run status',
+  'session list metadata should keep the compact live status first and the count secondary',
 );
 assert.equal(state.scopeCalls, 0, 'session list metadata should not render source/app/user scope labels anymore');
 assert.equal(state.statusCalls, 1, 'session list metadata should still render the live run status');

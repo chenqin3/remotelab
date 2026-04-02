@@ -7,7 +7,7 @@ function applyVisitorMode() {
   document.body.classList.add("visitor-mode");
   // Hide sidebar toggle, new session button, and management UI
   if (menuBtn) menuBtn.style.display = "none";
-  if (newAppBtn) newAppBtn.style.display = "none";
+  if (sortSessionListBtn) sortSessionListBtn.style.display = "none";
   if (newSessionBtn) newSessionBtn.style.display = "none";
   // Hide tool/model selectors and context management (visitors use defaults)
   if (inlineToolSelect) inlineToolSelect.style.display = "none";
@@ -27,8 +27,79 @@ function applyVisitorMode() {
   syncCodexImportButtons();
 }
 
+function applyShareSnapshotMode(snapshot) {
+  shareSnapshotMode = true;
+  shareSnapshotPayload = snapshot;
+  applyVisitorMode();
+  document.body.classList.add("share-snapshot-mode");
+  if (statusText) {
+    statusText.dataset.i18n = "status.readOnlySnapshot";
+    statusText.textContent = t("status.readOnlySnapshot");
+  }
+  if (msgInput) {
+    msgInput.dataset.i18nPlaceholder = "input.placeholder.readOnlySnapshot";
+    msgInput.placeholder = t("input.placeholder.readOnlySnapshot");
+  }
+}
+
 // ---- Init ----
 initResponsiveLayout();
+
+const MOBILE_INSTALL_SKIP_STORAGE_KEY = "remotelab.mobileInstall.skipUntil";
+const MOBILE_INSTALL_SKIP_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
+
+function isMobileInstallEligibleDevice() {
+  const ua = navigator.userAgent || "";
+  return /iPhone|iPad|iPod|Android/i.test(ua);
+}
+
+function isStandaloneDisplayMode() {
+  return !!(
+    (typeof window.matchMedia === "function" && window.matchMedia("(display-mode: standalone)").matches)
+    || navigator.standalone === true
+  );
+}
+
+function captureInstallSkipIntent() {
+  const url = new URL(window.location.href);
+  if (url.searchParams.get("skipInstall") !== "1") return;
+  try {
+    localStorage.setItem(
+      MOBILE_INSTALL_SKIP_STORAGE_KEY,
+      String(Date.now() + MOBILE_INSTALL_SKIP_DURATION_MS),
+    );
+  } catch {}
+  url.searchParams.delete("skipInstall");
+  history.replaceState(null, "", `${url.pathname}${url.search}`);
+}
+
+function hasRecentInstallSkip() {
+  try {
+    const until = Number(localStorage.getItem(MOBILE_INSTALL_SKIP_STORAGE_KEY) || 0);
+    if (!Number.isFinite(until) || until <= 0) return false;
+    if (until <= Date.now()) {
+      localStorage.removeItem(MOBILE_INSTALL_SKIP_STORAGE_KEY);
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function shouldOpenMobileInstallFlow(authInfo) {
+  const pathname = String(window.location?.pathname || "");
+  return !!(
+    authInfo
+    && authInfo.role === "owner"
+    && !visitorMode
+    && !shareSnapshotMode
+    && isMobileInstallEligibleDevice()
+    && !isStandaloneDisplayMode()
+    && !pathname.endsWith("/m/install")
+    && !hasRecentInstallSkip()
+  );
+}
 
 async function resolveInitialAuthInfo() {
   const bootstrapAuthInfo =
@@ -46,11 +117,22 @@ async function resolveInitialAuthInfo() {
 }
 
 async function initApp() {
-  const authInfo = await resolveInitialAuthInfo();
-  if (authInfo?.role === "visitor" && authInfo.sessionId) {
-    visitorSessionId = authInfo.sessionId;
-    applyVisitorMode();
+  captureInstallSkipIntent();
+
+  const shareSnapshot =
+    typeof getBootstrapShareSnapshot === "function"
+      ? getBootstrapShareSnapshot()
+      : null;
+  if (shareSnapshot) {
+    applyShareSnapshotMode(shareSnapshot);
+    syncAddToolModal();
+    syncForkButton();
+    syncShareButton();
+    await bootstrapShareSnapshotView();
+    return;
   }
+
+  const authInfo = await resolveInitialAuthInfo();
 
   const url = new URL(window.location.href);
   if (url.searchParams.has("visitor")) {
@@ -65,28 +147,35 @@ async function initApp() {
   if (visitorMode) {
     await bootstrapViaHttp();
     connect();
+    setupForegroundRefreshHandlers();
     return;
   }
 
-  initializePushNotifications();
+  if (shouldOpenMobileInstallFlow(authInfo)) {
+    const installUrl = typeof window.remotelabResolveProductPath === "function"
+      ? window.remotelabResolveProductPath("/m/install?source=auto")
+      : "m/install?source=auto";
+    window.location.replace(installUrl);
+    return;
+  }
+
+  if (typeof ensureServiceWorkerRegistration === "function") {
+    void ensureServiceWorkerRegistration();
+  }
+
+  initializePushNotifications({
+    prompt: typeof shouldPromptForInstalledNotifications === "function"
+      ? shouldPromptForInstalledNotifications()
+      : false,
+  });
 
   const toolsPromise = loadInlineTools({ skipModelLoad: true });
   const sessionsPromise = bootstrapViaHttp({ deferOwnerRestore: true });
-  const appsPromise = fetchAppsList().catch((error) => {
-    console.warn("[apps] Failed to load apps:", error.message);
-    return [];
-  });
-  const usersPromise = fetchUsersList().catch((error) => {
-    console.warn("[users] Failed to load users:", error.message);
-    return [];
-  });
-
   await Promise.all([toolsPromise, sessionsPromise]);
   restoreOwnerSessionSelection();
   connect();
+  setupForegroundRefreshHandlers();
   void loadModelsForCurrentTool();
-  void appsPromise;
-  void usersPromise;
 }
 
 initApp();

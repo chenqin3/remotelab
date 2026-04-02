@@ -1,12 +1,22 @@
 import { open, readdir } from 'fs/promises';
-import { homedir } from 'os';
 import { join } from 'path';
 import { statOrNull } from './fs-utils.mjs';
+import { listCodexSessionRoots } from './external-session-roots.mjs';
 
-const CODEX_SESSIONS_DIR = join(homedir(), '.codex', 'sessions');
 const SESSION_LOG_CACHE = new Map();
 const TAIL_CHUNK_BYTES = 128 * 1024;
 const MAX_TAIL_SCAN_BYTES = 2 * 1024 * 1024;
+let cachedSessionsRootSignature = '';
+
+async function getCodexSessionsDirs() {
+  const sessionsDirs = await listCodexSessionRoots();
+  const signature = sessionsDirs.join('|');
+  if (signature !== cachedSessionsRootSignature) {
+    cachedSessionsRootSignature = signature;
+    SESSION_LOG_CACHE.clear();
+  }
+  return sessionsDirs;
+}
 
 function pickNonNegativeInt(value) {
   return Number.isInteger(value) && value >= 0 ? value : null;
@@ -41,15 +51,18 @@ async function findSessionLogRecursive(rootDir, threadId) {
 export async function findCodexSessionLog(threadId) {
   if (!threadId) return null;
 
+  const sessionsDirs = await getCodexSessionsDirs();
   const cached = SESSION_LOG_CACHE.get(threadId);
   if (cached && await statOrNull(cached)) {
     return cached;
   }
 
-  const located = await findSessionLogRecursive(CODEX_SESSIONS_DIR, threadId);
-  if (located) {
-    SESSION_LOG_CACHE.set(threadId, located);
-    return located;
+  for (const sessionsDir of sessionsDirs) {
+    const located = await findSessionLogRecursive(sessionsDir, threadId);
+    if (located) {
+      SESSION_LOG_CACHE.set(threadId, located);
+      return located;
+    }
   }
 
   SESSION_LOG_CACHE.delete(threadId);

@@ -7,6 +7,7 @@ import { pathToFileURL } from 'url';
 
 const repoRoot = process.cwd();
 const tempHome = mkdtempSync(join(tmpdir(), 'remotelab-import-codex-'));
+const originalIncludeWindowsHomes = process.env.REMOTELAB_IMPORT_INCLUDE_WINDOWS_HOMES;
 
 function writeCodexSessionFile(filePath, { threadId, cwd, createdAt, events }) {
   mkdirSync(dirname(filePath), { recursive: true });
@@ -27,6 +28,7 @@ function writeCodexSessionFile(filePath, { threadId, cwd, createdAt, events }) {
 
 try {
   process.env.HOME = tempHome;
+  process.env.REMOTELAB_IMPORT_INCLUDE_WINDOWS_HOMES = '0';
   const projectNew = join(tempHome, 'workspace-new');
   const projectOld = join(tempHome, 'workspace-old');
   mkdirSync(projectNew, { recursive: true });
@@ -373,6 +375,11 @@ try {
     'old thread follow-up from external codex',
   );
 } finally {
+  if (originalIncludeWindowsHomes === undefined) {
+    delete process.env.REMOTELAB_IMPORT_INCLUDE_WINDOWS_HOMES;
+  } else {
+    process.env.REMOTELAB_IMPORT_INCLUDE_WINDOWS_HOMES = originalIncludeWindowsHomes;
+  }
   rmSync(tempHome, { recursive: true, force: true });
 }
 

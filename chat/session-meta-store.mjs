@@ -11,10 +11,72 @@ import {
   normalizeSessionWorkflowPriority,
   normalizeSessionWorkflowState,
 } from './session-workflow-state.mjs';
+import { normalizeSessionAgreements } from './session-agreements.mjs';
+import { normalizeSessionEntryMode } from './session-entry-mode.mjs';
+import { normalizeSessionTaskCard } from './session-task-card.mjs';
+import { DEFAULT_APP_ID, getBuiltinApp, normalizeAppId } from './apps.mjs';
 
 let sessionsMetaCache = null;
 let sessionsMetaCacheMtimeMs = null;
 const runSessionsMetaMutation = createSerialTaskQueue();
+
+function normalizeStoredTimestamp(value) {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  if (!trimmed) return '';
+  const time = Date.parse(trimmed);
+  return Number.isFinite(time) ? new Date(time).toISOString() : '';
+}
+
+function normalizeStoredSidebarOrder(value) {
+  const parsed = typeof value === 'number'
+    ? value
+    : parseInt(String(value || '').trim(), 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function normalizeStoredSessionSourceName(value) {
+  if (typeof value !== 'string') return '';
+  return value.trim().replace(/\s+/g, ' ');
+}
+
+function formatStoredSourceNameFromId(sourceId) {
+  const normalized = typeof sourceId === 'string' ? sourceId.trim() : '';
+  if (!normalized) return 'Chat';
+  return normalized
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
+function normalizeStoredSessionSourceFields(normalized) {
+  let changed = false;
+
+  const explicitSourceId = normalizeAppId(normalized.sourceId);
+  const nextSourceId = explicitSourceId || DEFAULT_APP_ID;
+
+  if (normalized.sourceId !== nextSourceId) {
+    normalized.sourceId = nextSourceId;
+    changed = true;
+  }
+
+  const explicitSourceName = normalizeStoredSessionSourceName(normalized.sourceName);
+  let nextSourceName = explicitSourceName;
+  if (!nextSourceName && nextSourceId !== DEFAULT_APP_ID) {
+    const builtinSource = getBuiltinApp(nextSourceId);
+    nextSourceName = builtinSource?.name || formatStoredSourceNameFromId(nextSourceId);
+  }
+
+  if (nextSourceName) {
+    if (normalized.sourceName !== nextSourceName) {
+      normalized.sourceName = nextSourceName;
+      changed = true;
+    }
+  } else if (Object.prototype.hasOwnProperty.call(normalized, 'sourceName')) {
+    delete normalized.sourceName;
+    changed = true;
+  }
+
+  return changed;
+}
 
 function normalizeStoredSessionMeta(meta) {
   if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
@@ -30,6 +92,15 @@ function normalizeStoredSessionMeta(meta) {
       changed = true;
     }
   }
+
+  for (const derivedField of ['managerState', 'workState']) {
+    if (Object.prototype.hasOwnProperty.call(normalized, derivedField)) {
+      delete normalized[derivedField];
+      changed = true;
+    }
+  }
+
+  changed = normalizeStoredSessionSourceFields(normalized) || changed;
 
   if (Object.prototype.hasOwnProperty.call(normalized, 'workflowState')) {
     const nextWorkflowState = normalizeSessionWorkflowState(normalized.workflowState || '');
@@ -53,6 +124,71 @@ function normalizeStoredSessionMeta(meta) {
       }
     } else {
       delete normalized.workflowPriority;
+      changed = true;
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(normalized, 'lastReviewedAt')) {
+    const nextLastReviewedAt = normalizeStoredTimestamp(normalized.lastReviewedAt);
+    if (nextLastReviewedAt) {
+      if (normalized.lastReviewedAt !== nextLastReviewedAt) {
+        normalized.lastReviewedAt = nextLastReviewedAt;
+        changed = true;
+      }
+    } else {
+      delete normalized.lastReviewedAt;
+      changed = true;
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(normalized, 'sidebarOrder')) {
+    const nextSidebarOrder = normalizeStoredSidebarOrder(normalized.sidebarOrder);
+    if (nextSidebarOrder) {
+      if (normalized.sidebarOrder !== nextSidebarOrder) {
+        normalized.sidebarOrder = nextSidebarOrder;
+        changed = true;
+      }
+    } else {
+      delete normalized.sidebarOrder;
+      changed = true;
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(normalized, 'entryMode')) {
+    const nextEntryMode = normalizeSessionEntryMode(normalized.entryMode);
+    if (nextEntryMode) {
+      if (normalized.entryMode !== nextEntryMode) {
+        normalized.entryMode = nextEntryMode;
+        changed = true;
+      }
+    } else {
+      delete normalized.entryMode;
+      changed = true;
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(normalized, 'activeAgreements')) {
+    const nextActiveAgreements = normalizeSessionAgreements(normalized.activeAgreements);
+    if (nextActiveAgreements.length > 0) {
+      if (JSON.stringify(normalized.activeAgreements) !== JSON.stringify(nextActiveAgreements)) {
+        normalized.activeAgreements = nextActiveAgreements;
+        changed = true;
+      }
+    } else {
+      delete normalized.activeAgreements;
+      changed = true;
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(normalized, 'taskCard')) {
+    const nextTaskCard = normalizeSessionTaskCard(normalized.taskCard);
+    if (nextTaskCard) {
+      if (JSON.stringify(normalized.taskCard) !== JSON.stringify(nextTaskCard)) {
+        normalized.taskCard = nextTaskCard;
+        changed = true;
+      }
+    } else {
+      delete normalized.taskCard;
       changed = true;
     }
   }

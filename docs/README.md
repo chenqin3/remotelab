@@ -15,7 +15,12 @@ Read these first when you need the current truth:
 2. `../README.md` / `../README.zh.md` — product framing, setup path, operator-facing expectations
 3. `project-architecture.md` — current shipped architecture and code map
 4. `../notes/current/core-domain-contract.md` — current domain/refactor baseline
-5. `setup.md` / `external-message-protocol.md` / other focused guides as needed
+5. `../notes/current/product-mainline.md` — current product operating loop and shared feedback-recording rule
+6. `../notes/current/product-surface-lifecycle.md` — current keep/iterate/retire rule for shipped product surfaces
+7. `setup.md` / `external-message-protocol.md` / other focused guides as needed
+8. `../notes/current/session-first-workflow-surfaces.md` — internal workflow-organization contract for session list / grouping / task-like views
+9. `../notes/current/model-sovereign-control-architecture.md` — current ownership model for manager, prompt, memory, and durable work-state boundaries
+10. `../notes/current/session-control-state-phase1.md` — current carrier-to-object mapping and first code landing for manager/work-state projection
 
 ## Keep These In Sync
 
@@ -25,6 +30,7 @@ When the system changes, update the matching surface instead of letting discussi
 - runtime topology, persistence model, code map, or request flow changes → `project-architecture.md`
 - repo rules, self-hosting workflow, or protected surfaces change → `../AGENTS.md`
 - domain/refactor baseline changes → `../notes/current/core-domain-contract.md`
+- current product mainline or shared feedback-recording rules change → `../notes/current/product-mainline.md`
 - outdated or conflicting notes → trim them, archive them, or rewrite them to point at the canonical doc
 
 ## Model-First Docs Principle
@@ -38,6 +44,7 @@ For setup, deployment, connector, and feature-rollout docs, assume the operator 
 - a good doc includes the prompt, one-round input packet, target state, exact config artifacts or paths, and concise validation
 - avoid full command-by-command walkthroughs for steps the AI can execute or repair on its own
 - write for low-interruption handoff: the human should usually be able to answer once, walk away, and return only for approvals, browser-only actions, checks, or final handoff
+- in product-facing docs, lead with the user problem and payoff: helping ordinary people hand repetitive digital work to AI with low operational overhead; session/app/orchestration terms belong later unless the doc is explicitly about architecture
 
 ## What Lives In `docs/`
 
@@ -48,6 +55,14 @@ For setup, deployment, connector, and feature-rollout docs, assume the operator 
 - `external-message-protocol.md` — canonical integration contract for external channels
 - `creating-apps.md` — user/developer guide for Apps
 
+### Supporting Internal Contracts
+
+- `../notes/current/product-mainline.md` — current product operating loop and shared feedback-recording rule
+- `../notes/current/product-surface-lifecycle.md` — current rule that shipped features stay reviewable and may later be simplified or retired
+- `../notes/current/session-first-workflow-surfaces.md` — current workflow-organization rule for session list / grouping / task-like views
+- `../notes/current/model-sovereign-control-architecture.md` — current control-layer ownership model for prompt, memory, manager state, and refactor direction
+- `../notes/current/session-control-state-phase1.md` — current implementation mapping for manager/work-state projection and Phase 1 boundary cleanup
+
 ### Focused Integrations
 
 - `automation-apps.md` — automation-as-App pattern for owner-side recurring workflows and review sessions
@@ -55,6 +70,7 @@ For setup, deployment, connector, and feature-rollout docs, assume the operator 
 - `feishu-bot-setup.md` — model-first operator + console contract for the RemoteLab Feishu connector
 - `github-auto-triage.md` — model-first GitHub intake and auto-reply rollout contract
 - `remote-capability-monitor.md` — remote-agent capability monitoring backed by a RemoteLab App and review session
+- `tunnel-diagnostics.md` — Cloudflare Tunnel latency probe workflow for separating app cost from edge/tunnel cost
 - `voice-connector.md` — model-first wake-word speaker/microphone connector contract for RemoteLab
 
 ## What Lives In `notes/`

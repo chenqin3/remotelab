@@ -1,159 +1,8 @@
-// ---- Responsive layout ----
-const MOBILE_KEYBOARD_OPEN_THRESHOLD = 120;
-const layoutSubscribers = new Set();
-let layoutPassHandle = 0;
-let pendingLayoutReason = null;
-let currentLayoutState = null;
-
-function scheduleAnimationFrame(callback) {
-  if (typeof window?.requestAnimationFrame === "function") {
-    return window.requestAnimationFrame(callback);
-  }
-  if (typeof requestAnimationFrame === "function") {
-    return requestAnimationFrame(callback);
-  }
-  callback();
-  return 0;
-}
-
-function getLayoutViewportHeightPx() {
-  const innerHeight = window.innerHeight || document.documentElement.clientHeight || 0;
-  return Math.round(innerHeight);
-}
-
-function getVisualViewportHeightPx() {
-  const visualHeight = window.visualViewport?.height;
-  if (Number.isFinite(visualHeight) && visualHeight > 0) {
-    return Math.round(visualHeight);
-  }
-  return 0;
-}
-
-function buildLayoutState() {
-  const layoutViewportHeight = getLayoutViewportHeightPx();
-  const visualViewportHeight = getVisualViewportHeightPx();
-  const viewportHeight = visualViewportHeight > 0
-    ? Math.min(layoutViewportHeight || visualViewportHeight, visualViewportHeight)
-    : layoutViewportHeight;
-  const keyboardInsetHeight = !isDesktop && layoutViewportHeight > 0
-    ? Math.max(0, layoutViewportHeight - viewportHeight)
-    : 0;
-  return {
-    isDesktop,
-    layoutViewportHeight,
-    viewportHeight,
-    keyboardInsetHeight,
-    keyboardOpen: !isDesktop && keyboardInsetHeight >= MOBILE_KEYBOARD_OPEN_THRESHOLD,
-  };
-}
-
-function applyLayoutState(state) {
-  if (state.viewportHeight > 0) {
-    document.documentElement.style.setProperty("--app-height", `${state.viewportHeight}px`);
-  }
-  document.documentElement.style.setProperty("--keyboard-inset-height", `${state.keyboardInsetHeight}px`);
-  document.documentElement.classList.toggle("keyboard-open", state.keyboardOpen);
-  document.body?.classList.toggle("keyboard-open", state.keyboardOpen);
-}
-
-function getLayoutState() {
-  if (!currentLayoutState) {
-    currentLayoutState = buildLayoutState();
-    applyLayoutState(currentLayoutState);
-  }
-  return currentLayoutState;
-}
-
-function runLayoutPass(reason = "layout") {
-  layoutPassHandle = 0;
-  pendingLayoutReason = null;
-  currentLayoutState = buildLayoutState();
-  applyLayoutState(currentLayoutState);
-  for (const subscriber of layoutSubscribers) {
-    try {
-      subscriber(currentLayoutState, reason);
-    } catch (error) {
-      console.warn("[layout] Subscriber failed:", error.message);
-    }
-  }
-  return currentLayoutState;
-}
-
-function requestLayoutPass(reason = "layout") {
-  pendingLayoutReason = reason;
-  if (layoutPassHandle) {
-    return layoutPassHandle;
-  }
-  layoutPassHandle = scheduleAnimationFrame(() => {
-    runLayoutPass(pendingLayoutReason || reason);
-  });
-  return layoutPassHandle;
-}
-
-function subscribeLayoutPass(subscriber, { immediate = false } = {}) {
-  if (typeof subscriber !== "function") {
-    return () => {};
-  }
-  layoutSubscribers.add(subscriber);
-  if (immediate) {
-    subscriber(getLayoutState(), "subscribe");
-  }
-  return () => {
-    layoutSubscribers.delete(subscriber);
-  };
-}
-
-function getViewportHeightPx() {
-  return getLayoutState().viewportHeight;
-}
-
-function syncViewportHeight() {
-  return runLayoutPass("viewport");
-}
-
-function focusComposer({ force = false, preventScroll = false } = {}) {
-  if (!msgInput?.focus) return false;
-  if (!force && !getLayoutState().isDesktop) return false;
-  try {
-    if (preventScroll) {
-      msgInput.focus({ preventScroll: true });
-    } else {
-      msgInput.focus();
-    }
-  } catch {
-    msgInput.focus();
-  }
-  return true;
-}
-
-window.RemoteLabLayout = {
-  getState: getLayoutState,
-  getViewportHeight: getViewportHeightPx,
-  requestPass: requestLayoutPass,
-  subscribe: subscribeLayoutPass,
-  syncNow: runLayoutPass,
-  focusComposer,
-};
-
-function initResponsiveLayout() {
-  const mq = window.matchMedia("(min-width: 768px)");
-  function onBreakpointChange(e) {
-    isDesktop = e.matches;
-    sidebarOverlay.classList.remove("collapsed");
-    if (isDesktop) {
-      document.documentElement.classList.remove("keyboard-open");
-      document.body?.classList.remove("keyboard-open");
-      sidebarOverlay.classList.remove("open");
-    }
-    runLayoutPass("breakpoint");
-  }
-  window.addEventListener("resize", () => requestLayoutPass("window-resize"));
-  window.visualViewport?.addEventListener("resize", () => requestLayoutPass("visual-viewport-resize"));
-  mq.addEventListener("change", onBreakpointChange);
-  onBreakpointChange(mq);
-}
-
 // ---- Thinking toggle / effort select ----
+function t(key, vars) {
+  return window.remotelabT ? window.remotelabT(key, vars) : key;
+}
+
 let runtimeSelectionSyncPromise = Promise.resolve();
 let lastSyncedRuntimeSelectionPayload = '';
 
@@ -190,6 +39,125 @@ function queueRuntimeSelectionSync() {
         console.warn('[runtime-selection] Failed to sync current selection:', error.message);
       }
     });
+}
+
+function cloneReasoningState(reasoning, fallbackLabel = t("tooling.thinking")) {
+  if (!reasoning || typeof reasoning !== "object") return null;
+  const kind = String(reasoning.kind || "").trim().toLowerCase();
+  const label = String(reasoning.label || fallbackLabel).trim() || fallbackLabel;
+  if (kind === "enum") {
+    const levels = [...new Set(
+      (Array.isArray(reasoning.levels) ? reasoning.levels : [])
+        .map((level) => String(level || "").trim())
+        .filter(Boolean),
+    )];
+    if (levels.length === 0) return null;
+    const defaultValue = String(
+      reasoning.default || reasoning.defaultReasoning || reasoning.defaultEffort || levels[0],
+    ).trim();
+    return {
+      kind,
+      label,
+      levels,
+      default: levels.includes(defaultValue) ? defaultValue : levels[0],
+    };
+  }
+  if (kind === "toggle" || kind === "none") {
+    return { kind, label };
+  }
+  return null;
+}
+
+function findCurrentToolModelRecord(modelId = selectedModel) {
+  if (!Array.isArray(currentToolModels) || currentToolModels.length === 0) return null;
+  if (modelId) {
+    const matched = currentToolModels.find((model) => model.id === modelId);
+    if (matched) return matched;
+  }
+  return currentToolModels[0] || null;
+}
+
+function resolveActiveReasoningState(modelId = selectedModel) {
+  const fallbackReasoning =
+    cloneReasoningState(currentToolBaseReasoning)
+    || { kind: "none", label: t("tooling.thinking") };
+  const modelData = findCurrentToolModelRecord(modelId);
+  const modelReasoning = cloneReasoningState(modelData?.reasoning, fallbackReasoning.label);
+  return {
+    modelData,
+    reasoning: modelReasoning || fallbackReasoning,
+  };
+}
+
+function applyCurrentModelReasoningUi({ sessionPreferences = null, preserveCurrentSelection = false } = {}) {
+  const { modelData, reasoning } = resolveActiveReasoningState();
+  currentToolReasoningKind = reasoning.kind || "none";
+  currentToolReasoningLabel = reasoning.label || t("tooling.thinking");
+  currentToolReasoningDefault =
+    currentToolReasoningKind === "enum"
+      ? (reasoning.default || null)
+      : null;
+  currentToolEffortLevels =
+    currentToolReasoningKind === "enum"
+      ? reasoning.levels || []
+      : null;
+  thinkingToggle.textContent = currentToolReasoningLabel;
+
+  if (currentToolReasoningKind === "enum") {
+    thinkingToggle.style.display = "none";
+    effortSelect.style.display = "";
+    effortSelect.innerHTML = "";
+    for (const level of currentToolEffortLevels) {
+      const opt = document.createElement("option");
+      opt.value = level;
+      opt.textContent = level;
+      effortSelect.appendChild(opt);
+    }
+
+    const storedEffort = selectedTool
+      ? (localStorage.getItem(`selectedEffort_${selectedTool}`) || "")
+      : "";
+    const preferredEffort = sessionPreferences?.hasEffort
+      ? sessionPreferences.effort
+      : preserveCurrentSelection
+        ? (selectedEffort || storedEffort)
+        : storedEffort;
+    const modelDefaultEffort = modelData?.defaultEffort || modelData?.defaultReasoning || "";
+
+    if (preferredEffort && currentToolEffortLevels.includes(preferredEffort)) {
+      effortSelect.value = preferredEffort;
+      selectedEffort = preferredEffort;
+    } else if (modelDefaultEffort && currentToolEffortLevels.includes(modelDefaultEffort)) {
+      effortSelect.value = modelDefaultEffort;
+      selectedEffort = modelDefaultEffort;
+    } else if (
+      currentToolReasoningDefault
+      && currentToolEffortLevels.includes(currentToolReasoningDefault)
+    ) {
+      effortSelect.value = currentToolReasoningDefault;
+      selectedEffort = currentToolReasoningDefault;
+    } else if (currentToolEffortLevels[0]) {
+      effortSelect.value = currentToolEffortLevels[0];
+      selectedEffort = currentToolEffortLevels[0];
+    } else {
+      selectedEffort = "";
+    }
+    return;
+  }
+
+  selectedEffort = null;
+  effortSelect.style.display = "none";
+
+  if (currentToolReasoningKind === "toggle") {
+    thinkingToggle.style.display = "";
+    if (sessionPreferences?.hasThinking) {
+      thinkingEnabled = sessionPreferences.thinking;
+    }
+    updateThinkingUI();
+    return;
+  }
+
+  thinkingToggle.style.display = "none";
 }
 
 function updateThinkingUI() {
@@ -309,7 +277,7 @@ function getAddToolDraft() {
     addToolRuntimeFamilySelect?.value || "claude-stream-json";
   const models = parseModelLines(addToolModelsInput?.value || "");
   const reasoningKind = addToolReasoningKindSelect?.value || "toggle";
-  const reasoning = { kind: reasoningKind, label: "Thinking" };
+  const reasoning = { kind: reasoningKind, label: t("tooling.thinking") };
   if (reasoningKind === "enum") {
     reasoning.levels = parseReasoningLevels(addToolReasoningLevelsInput?.value || "")
       .length > 0
@@ -364,36 +332,99 @@ function buildProviderBasePrompt() {
 
 function updateCopyButtonLabel(button, label) {
   if (!button) return;
-  const original = button.dataset.originalLabel || button.textContent;
-  const originalTitle = button.dataset.originalTitle || button.title || "";
+  const original = button.dataset.originalLabel || getHeaderActionButtonLabel(button);
   button.dataset.originalLabel = original;
-  button.dataset.originalTitle = originalTitle;
-  button.textContent = label;
+  if (button.dataset.originalTitle === undefined) {
+    button.dataset.originalTitle = getHeaderActionButtonAttribute(button, "title");
+  }
+  if (button.dataset.originalAriaLabel === undefined) {
+    button.dataset.originalAriaLabel = getHeaderActionButtonAttribute(button, "aria-label");
+  }
+  setHeaderActionButtonLabel(button, label);
   window.clearTimeout(button._copyResetTimer);
   button._copyResetTimer = window.setTimeout(() => {
-    button.textContent = button.dataset.originalLabel || original;
-    button.title = button.dataset.originalTitle || originalTitle;
+    setHeaderActionButtonLabel(button, button.dataset.originalLabel || original);
+    restoreHeaderActionButtonAccessibility(button);
   }, 1400);
 }
 
-function updateActionButtonLabel(button, label, {
-  title = "",
-  durationMs = 1800,
-} = {}) {
-  if (!button) return;
-  const original = button.dataset.originalLabel || button.textContent;
-  const originalTitle = button.dataset.originalTitle || button.title || "";
-  button.dataset.originalLabel = original;
-  button.dataset.originalTitle = originalTitle;
-  button.textContent = label;
-  if (title) {
-    button.title = title;
+function getHeaderActionButtonLabelNode(button) {
+  if (!button || typeof button.querySelector !== "function") return null;
+  const labelNode = button.querySelector(".header-action-label");
+  if (!labelNode) return null;
+  if (labelNode.classList && typeof labelNode.classList.contains === "function") {
+    return labelNode.classList.contains("header-action-label") ? labelNode : null;
   }
-  window.clearTimeout(button._copyResetTimer);
-  button._copyResetTimer = window.setTimeout(() => {
-    button.textContent = button.dataset.originalLabel || original;
-    button.title = button.dataset.originalTitle || originalTitle;
-  }, durationMs);
+  if (typeof labelNode.matches === "function") {
+    return labelNode.matches(".header-action-label") ? labelNode : null;
+  }
+  return labelNode;
+}
+
+function getHeaderActionButtonLabel(button) {
+  const labelNode = getHeaderActionButtonLabelNode(button);
+  return labelNode ? labelNode.textContent : button?.textContent || "";
+}
+
+function getHeaderActionButtonAttribute(button, name) {
+  if (!button) return "";
+  if (typeof button.getAttribute === "function") {
+    return button.getAttribute(name) || "";
+  }
+  return typeof button[name] === "string" ? button[name] : "";
+}
+
+function setHeaderActionButtonAttribute(button, name, value) {
+  if (!button) return;
+  if (typeof button.setAttribute === "function") {
+    button.setAttribute(name, value);
+    return;
+  }
+  button[name] = value;
+}
+
+function removeHeaderActionButtonAttribute(button, name) {
+  if (!button) return;
+  if (typeof button.removeAttribute === "function") {
+    button.removeAttribute(name);
+    return;
+  }
+  delete button[name];
+}
+
+function setHeaderActionButtonLabel(button, label) {
+  if (!button) return;
+  const labelNode = getHeaderActionButtonLabelNode(button);
+  if (labelNode) {
+    labelNode.textContent = label;
+  } else {
+    button.textContent = label;
+  }
+  setHeaderActionButtonAttribute(button, "title", label);
+  setHeaderActionButtonAttribute(button, "aria-label", label);
+}
+
+function restoreHeaderActionButtonAccessibility(button) {
+  if (!button) return;
+  if (button.dataset.originalTitle !== undefined) {
+    if (button.dataset.originalTitle) {
+      setHeaderActionButtonAttribute(button, "title", button.dataset.originalTitle);
+    } else {
+      removeHeaderActionButtonAttribute(button, "title");
+    }
+  }
+  if (button.dataset.originalAriaLabel !== undefined) {
+    if (button.dataset.originalAriaLabel) {
+      setHeaderActionButtonAttribute(button, "aria-label", button.dataset.originalAriaLabel);
+    } else {
+      removeHeaderActionButtonAttribute(button, "aria-label");
+    }
+  }
+}
+
+function getToolingLabel(key, vars) {
+  if (typeof t === "function") return t(key, vars);
+  return window.remotelabT ? window.remotelabT(key, vars) : key;
 }
 
 function resetHeaderActionButton(button) {
@@ -401,11 +432,9 @@ function resetHeaderActionButton(button) {
   button.disabled = false;
   window.clearTimeout(button._copyResetTimer);
   if (button.dataset.originalLabel) {
-    button.textContent = button.dataset.originalLabel;
+    setHeaderActionButtonLabel(button, button.dataset.originalLabel);
   }
-  if (button.dataset.originalTitle) {
-    button.title = button.dataset.originalTitle;
-  }
+  restoreHeaderActionButtonAccessibility(button);
 }
 
 function syncShareButton() {
@@ -430,14 +459,14 @@ function syncForkButton() {
   forkSessionBtn.disabled = !session || activity.run.state === "running" || activity.compact.state === "pending";
 }
 
-let isImportingAllCodex = false;
-let importingCodexSessionId = null;
+let isImportingAllExternal = false;
+let importingExternalSessionId = null;
 
-function countCodexImportSkipped(historySkipped = [], reason = "") {
+function countExternalImportSkipped(historySkipped = [], reason = "") {
   return historySkipped.filter((entry) => entry?.reason === reason).length;
 }
 
-function getCodexImportMetrics(result = {}) {
+function getExternalImportMetrics(result = {}) {
   const importedSessions = Array.isArray(result?.imported) ? result.imported : [];
   const historyImported = Array.isArray(result?.historyImported) ? result.historyImported : [];
   const historyBaselined = Array.isArray(result?.historyBaselined) ? result.historyBaselined : [];
@@ -455,15 +484,15 @@ function getCodexImportMetrics(result = {}) {
     historyImportedCount: historyImported.length,
     historyBaselinedCount: historyBaselined.length,
     appendedEventCount,
-    upToDateCount: countCodexImportSkipped(historySkipped, "history-up-to-date"),
-    divergedCount: countCodexImportSkipped(historySkipped, "history-diverged"),
-    rewoundCount: countCodexImportSkipped(historySkipped, "source-rewound"),
-    noHistoryCount: countCodexImportSkipped(historySkipped, "no-history-events"),
+    upToDateCount: countExternalImportSkipped(historySkipped, "history-up-to-date"),
+    divergedCount: countExternalImportSkipped(historySkipped, "history-diverged"),
+    rewoundCount: countExternalImportSkipped(historySkipped, "source-rewound"),
+    noHistoryCount: countExternalImportSkipped(historySkipped, "no-history-events"),
   };
 }
 
-function buildCodexImportFeedback(result, { single = false } = {}) {
-  const metrics = getCodexImportMetrics(result);
+function buildExternalImportFeedback(result, { single = false } = {}) {
+  const metrics = getExternalImportMetrics(result);
 
   if (metrics.importedSessionCount > 0 || metrics.historyImportedCount > 0) {
     const details = [];
@@ -477,15 +506,15 @@ function buildCodexImportFeedback(result, { single = false } = {}) {
       details.push(`+${metrics.appendedEventCount} event${metrics.appendedEventCount === 1 ? "" : "s"}`);
     }
     return {
-      label: "Updated",
+      label: "Imported",
       title: details.join(" · "),
     };
   }
 
-  if (metrics.historyBaselinedCount > 0) {
+  if (!single && metrics.historyBaselinedCount > 0) {
     return {
-      label: "Synced",
-      title: `Established transcript tracking for ${metrics.historyBaselinedCount} session${metrics.historyBaselinedCount === 1 ? "" : "s"}`,
+      label: "Baselined",
+      title: `${metrics.historyBaselinedCount} linked session${metrics.historyBaselinedCount === 1 ? "" : "s"} now tracked without re-importing local-only history.`,
     };
   }
 
@@ -493,35 +522,49 @@ function buildCodexImportFeedback(result, { single = false } = {}) {
     if (metrics.divergedCount > 0) {
       return {
         label: "Skipped",
-        title: "RemoteLab already has newer local history than the linked Codex log.",
+        title: "This session has local-only history beyond the last imported source snapshot, so automatic transcript sync was skipped.",
       };
     }
     if (metrics.rewoundCount > 0) {
       return {
         label: "Skipped",
-        title: "The linked Codex log is shorter than the imported transcript history.",
+        title: "The linked source log is shorter than the imported transcript history.",
       };
     }
     if (metrics.noHistoryCount > 0) {
       return {
         label: "Empty",
-        title: "The linked Codex log does not contain importable transcript events yet.",
+        title: "The linked source log does not contain importable transcript events yet.",
       };
     }
     if (metrics.upToDateCount > 0) {
       return {
         label: "Current",
-        title: "This session already has the latest imported Codex transcript history.",
+        title: "This session already has the latest imported transcript history.",
       };
     }
   }
 
   return {
-    label: single ? "Current" : "No change",
+    label: "Current",
     title: single
-      ? "No new Codex transcript history was found for this session."
-      : "No new Codex sessions or transcript updates were found.",
+      ? "This linked session is already up to date."
+      : "No new linked sessions or transcript updates were found.",
   };
+}
+
+function sessionSupportsExternalImport(session) {
+  if (!(session && typeof session === "object")) return false;
+  return !!(
+    session.importSourceType
+    || session.importedFromCodex === true
+    || session.importedFromClaude === true
+    || session.importedExternalPath
+    || session.importedCodexPath
+    || session.importedClaudePath
+    || session.codexThreadId
+    || session.claudeSessionId
+  );
 }
 
 function syncCodexImportButtons() {
@@ -531,14 +574,14 @@ function syncCodexImportButtons() {
     if (!visible) {
       resetHeaderActionButton(importAllCodexBtn);
     } else {
-      importAllCodexBtn.disabled = isImportingAllCodex;
+      importAllCodexBtn.disabled = isImportingAllExternal;
     }
   }
 
   if (!importSessionCodexBtn) return;
 
   const session = getCurrentSession();
-  const visible = !visitorMode && !!session?.id && !!session?.codexThreadId;
+  const visible = !visitorMode && !!session?.id && sessionSupportsExternalImport(session);
   importSessionCodexBtn.style.display = visible ? "" : "none";
   if (!visible) {
     resetHeaderActionButton(importSessionCodexBtn);
@@ -548,46 +591,46 @@ function syncCodexImportButtons() {
   const activity = getSessionActivity(session);
   const busy = isSessionBusy(session) || session?.archived === true;
   importSessionCodexBtn.disabled =
-    importingCodexSessionId === session.id
+    importingExternalSessionId === session.id
     || !session
     || busy
     || activity.compact.state === "pending";
 }
 
-async function importAllCodexSessionsFromUi() {
-  if (visitorMode || isImportingAllCodex || !importAllCodexBtn) return;
+async function importAllExternalSessionsFromUi() {
+  if (visitorMode || isImportingAllExternal || !importAllCodexBtn) return;
 
   const original = importAllCodexBtn.dataset.originalLabel || importAllCodexBtn.textContent;
   importAllCodexBtn.dataset.originalLabel = original;
-  isImportingAllCodex = true;
+  isImportingAllExternal = true;
   importAllCodexBtn.disabled = true;
   importAllCodexBtn.textContent = "Importing...";
 
   try {
-    const data = await dispatchAction({ action: "import_codex_all" });
+    const data = await dispatchAction({ action: "import_external_all" });
     if (!data?.result) {
       updateActionButtonLabel(importAllCodexBtn, "Failed", {
-        title: "Failed to import Codex sessions. Check the server logs for details.",
+        title: "Failed to import external sessions. Check the server logs for details.",
       });
       return;
     }
-    const feedback = buildCodexImportFeedback(data.result);
+    const feedback = buildExternalImportFeedback(data.result);
     updateActionButtonLabel(importAllCodexBtn, feedback.label, {
       title: feedback.title,
     });
   } finally {
-    isImportingAllCodex = false;
+    isImportingAllExternal = false;
     syncCodexImportButtons();
   }
 }
 
-async function importCurrentCodexSessionFromUi() {
+async function importCurrentExternalSessionFromUi() {
   const session = getCurrentSession();
   if (
     visitorMode
     || !session?.id
-    || !session?.codexThreadId
-    || importingCodexSessionId
+    || !sessionSupportsExternalImport(session)
+    || importingExternalSessionId
     || !importSessionCodexBtn
   ) {
     return;
@@ -595,13 +638,13 @@ async function importCurrentCodexSessionFromUi() {
 
   const original = importSessionCodexBtn.dataset.originalLabel || importSessionCodexBtn.textContent;
   importSessionCodexBtn.dataset.originalLabel = original;
-  importingCodexSessionId = session.id;
+  importingExternalSessionId = session.id;
   importSessionCodexBtn.disabled = true;
   importSessionCodexBtn.textContent = "Importing...";
 
   try {
     const data = await dispatchAction({
-      action: "import_codex_session",
+      action: "import_external_session",
       sessionId: session.id,
     });
     if (currentSessionId !== session.id) {
@@ -609,20 +652,47 @@ async function importCurrentCodexSessionFromUi() {
     }
     if (!data?.result) {
       updateActionButtonLabel(importSessionCodexBtn, "Failed", {
-        title: "Failed to import Codex transcript history for this session.",
+        title: "Failed to import transcript history for this session.",
       });
       return;
     }
-    const feedback = buildCodexImportFeedback(data.result, { single: true });
+    const feedback = buildExternalImportFeedback(data.result, { single: true });
     updateActionButtonLabel(importSessionCodexBtn, feedback.label, {
       title: feedback.title,
     });
   } finally {
-    if (importingCodexSessionId === session.id) {
-      importingCodexSessionId = null;
+    if (importingExternalSessionId === session.id) {
+      importingExternalSessionId = null;
     }
     syncCodexImportButtons();
   }
+}
+
+function getShareSnapshotTitle(session) {
+  const name = typeof session?.name === "string" ? session.name.trim() : "";
+  if (name) return name;
+  const tool = typeof session?.tool === "string" ? session.tool.trim() : "";
+  if (tool) return tool;
+  return `RemoteLab ${getToolingLabel("status.readOnlySnapshot")}`;
+}
+
+function buildShareSnapshotShareText(session, shareUrl) {
+  const title = getShareSnapshotTitle(session);
+  const link = typeof shareUrl === "string" ? shareUrl.trim() : "";
+  return link ? `${title}\n${link}` : title;
+}
+
+function getShareSnapshotBaseUrl() {
+  if (typeof window.remotelabGetProductBaseUrl === "function") {
+    return window.remotelabGetProductBaseUrl();
+  }
+  if (typeof document === "object" && typeof document.baseURI === "string" && document.baseURI) {
+    return document.baseURI;
+  }
+  if (typeof location === "object" && typeof location.href === "string" && location.href) {
+    return location.href;
+  }
+  return location.origin;
 }
 
 async function shareCurrentSessionSnapshot() {
@@ -632,7 +702,10 @@ async function shareCurrentSessionSnapshot() {
   shareSnapshotBtn.disabled = true;
 
   try {
-    const res = await fetch(`/api/sessions/${encodeURIComponent(currentSessionId)}/share`, {
+    const shareEndpoint = typeof window.remotelabResolveProductPath === "function"
+      ? window.remotelabResolveProductPath(`/api/sessions/${encodeURIComponent(currentSessionId)}/share`)
+      : `/api/sessions/${encodeURIComponent(currentSessionId)}/share`;
+    const res = await fetch(shareEndpoint, {
       method: "POST",
     });
 
@@ -642,8 +715,9 @@ async function shareCurrentSessionSnapshot() {
     } catch {}
 
     const shareUrl = payload?.share?.url
-      ? new URL(payload.share.url, location.origin).toString()
+      ? new URL(payload.share.url, getShareSnapshotBaseUrl()).toString()
       : null;
+    const shareText = buildShareSnapshotShareText(currentSession, shareUrl);
 
     if (!res.ok || !shareUrl) {
       throw new Error(payload?.error || "Failed to create share link");
@@ -651,12 +725,8 @@ async function shareCurrentSessionSnapshot() {
 
     if (navigator.share) {
       try {
-        await navigator.share({
-          title: currentSession?.name || currentSession?.tool || "RemoteLab snapshot",
-          text: "Read-only RemoteLab session snapshot",
-          url: shareUrl,
-        });
-        updateCopyButtonLabel(shareSnapshotBtn, "Shared");
+        await navigator.share({ text: shareText });
+        updateCopyButtonLabel(shareSnapshotBtn, getToolingLabel("action.share"));
         return;
       } catch (err) {
         if (err?.name === "AbortError") return;
@@ -664,15 +734,15 @@ async function shareCurrentSessionSnapshot() {
     }
 
     try {
-      await copyText(shareUrl);
-      updateCopyButtonLabel(shareSnapshotBtn, "Copied");
+      await copyText(shareText);
+      updateCopyButtonLabel(shareSnapshotBtn, getToolingLabel("action.copied"));
     } catch {
-      window.prompt("Copy share link", shareUrl);
-      updateCopyButtonLabel(shareSnapshotBtn, "Ready");
+      window.prompt("Copy share text", shareText);
+      updateCopyButtonLabel(shareSnapshotBtn, getToolingLabel("action.copy"));
     }
   } catch (err) {
     console.warn("[share] Failed to create snapshot:", err.message);
-    updateCopyButtonLabel(shareSnapshotBtn, "Failed");
+    updateCopyButtonLabel(shareSnapshotBtn, getToolingLabel("action.copyFailed"));
   } finally {
     shareSnapshotBtn.disabled = false;
     syncShareButton();
@@ -685,7 +755,7 @@ async function forkCurrentSession() {
   const original = forkSessionBtn.dataset.originalLabel || forkSessionBtn.textContent;
   forkSessionBtn.dataset.originalLabel = original;
   forkSessionBtn.disabled = true;
-  forkSessionBtn.textContent = "Forking…";
+  forkSessionBtn.textContent = `${getToolingLabel("action.fork")}…`;
 
   try {
     const data = await fetchJsonOrRedirect(`/api/sessions/${encodeURIComponent(currentSessionId)}/fork`, {
@@ -694,13 +764,13 @@ async function forkCurrentSession() {
     if (data.session) {
       upsertSession(data.session);
       renderSessionList();
-      updateCopyButtonLabel(forkSessionBtn, "Forked");
+      updateCopyButtonLabel(forkSessionBtn, getToolingLabel("action.fork"));
     } else {
-      updateCopyButtonLabel(forkSessionBtn, "Failed");
+      updateCopyButtonLabel(forkSessionBtn, getToolingLabel("action.copyFailed"));
     }
   } catch (err) {
     console.warn("[fork] Failed to fork session:", err.message);
-    updateCopyButtonLabel(forkSessionBtn, "Failed");
+    updateCopyButtonLabel(forkSessionBtn, getToolingLabel("action.copyFailed"));
   } finally {
     syncForkButton();
   }
@@ -808,7 +878,7 @@ function renderInlineToolOptions(selectedValue, emptyMessage = "No agents found"
 
   const addMoreOpt = document.createElement("option");
   addMoreOpt.value = ADD_MORE_TOOL_VALUE;
-  addMoreOpt.textContent = "+ Add more...";
+  addMoreOpt.textContent = t("settings.apps.addToolMore");
   inlineToolSelect.appendChild(addMoreOpt);
 
   if (selectedValue && toolsList.some((tool) => tool.id === selectedValue)) {
@@ -816,6 +886,32 @@ function renderInlineToolOptions(selectedValue, emptyMessage = "No agents found"
   } else if (toolsList[0]) {
     inlineToolSelect.value = toolsList[0].id;
   }
+}
+
+function getVisiblePrimaryToolOptions(keepToolIds = []) {
+  const allKeepIds = [
+    ...(Array.isArray(keepToolIds) ? keepToolIds : [keepToolIds]),
+    selectedTool,
+    preferredTool,
+  ];
+  return prioritizeToolOptions(
+    filterPrimaryToolOptions(
+      (Array.isArray(allToolsList) ? allToolsList : []).filter((tool) => tool?.available),
+      { keepIds: allKeepIds },
+    ),
+  );
+}
+
+function refreshPrimaryToolPicker({ keepToolIds = [], selectedValue = "" } = {}) {
+  toolsList = getVisiblePrimaryToolOptions(keepToolIds);
+  const resolvedTool = resolvePreferredToolId(toolsList, [
+    selectedValue,
+    ...(Array.isArray(keepToolIds) ? keepToolIds : [keepToolIds]),
+    selectedTool,
+    preferredTool,
+  ]);
+  renderInlineToolOptions(resolvedTool);
+  return resolvedTool;
 }
 
 const modelResponseCache = new Map();
@@ -827,7 +923,7 @@ async function fetchModelResponse(toolId, { refresh = false } = {}) {
       models: [],
       effortLevels: null,
       defaultModel: null,
-      reasoning: { kind: "none", label: "Thinking" },
+      reasoning: { kind: "none", label: t("tooling.thinking") },
     };
   }
 
@@ -856,6 +952,7 @@ async function fetchModelResponse(toolId, { refresh = false } = {}) {
 
 async function loadInlineTools({ skipModelLoad = false } = {}) {
   if (visitorMode) {
+    allToolsList = [];
     toolsList = [];
     selectedTool = null;
     selectedModel = null;
@@ -864,11 +961,8 @@ async function loadInlineTools({ skipModelLoad = false } = {}) {
   }
   try {
     const data = await fetchJsonOrRedirect("/api/tools");
-    toolsList = (data.tools || []).filter((t) => t.available);
-    const initialTool = [selectedTool, preferredTool, toolsList[0]?.id].find(
-      (toolId) => toolId && toolsList.some((t) => t.id === toolId),
-    );
-    renderInlineToolOptions(initialTool);
+    allToolsList = Array.isArray(data.tools) ? data.tools : [];
+    const initialTool = refreshPrimaryToolPicker();
     if (initialTool) {
       selectedTool = initialTool;
       if (!preferredTool) {
@@ -879,26 +973,18 @@ async function loadInlineTools({ skipModelLoad = false } = {}) {
     if (!skipModelLoad) {
       await loadModelsForCurrentTool();
     }
-    if (typeof renderAppToolSelectOptions === "function") {
-      renderAppToolSelectOptions(newAppToolSelect, newAppToolSelect?.value || selectedTool || initialTool || "");
-    }
-    if (typeof renderSettingsAppsPanel === "function") {
-      renderSettingsAppsPanel();
-    }
   } catch (err) {
+    allToolsList = [];
     toolsList = [];
     console.warn("[tools] Failed to load tools:", err.message);
     renderInlineToolOptions("", "Failed to load agents");
-    if (typeof renderAppToolSelectOptions === "function") {
-      renderAppToolSelectOptions(newAppToolSelect, newAppToolSelect?.value || "");
-    }
   }
 }
 
 inlineToolSelect.addEventListener("change", async () => {
   const nextTool = inlineToolSelect.value;
   if (nextTool === ADD_MORE_TOOL_VALUE) {
-    renderInlineToolOptions(selectedTool || preferredTool || toolsList[0]?.id || "");
+    renderInlineToolOptions(resolvePreferredToolId(toolsList, [selectedTool, preferredTool]));
     openAddToolModal();
     return;
   }
@@ -916,9 +1002,10 @@ inlineToolSelect.addEventListener("change", async () => {
 async function loadModelsForCurrentTool({ refresh = false } = {}) {
   if (visitorMode) {
     currentToolModels = [];
+    currentToolBaseReasoning = { kind: "none", label: t("tooling.thinking") };
     currentToolEffortLevels = null;
     currentToolReasoningKind = "none";
-    currentToolReasoningLabel = "Thinking";
+    currentToolReasoningLabel = t("tooling.thinking");
     currentToolReasoningDefault = null;
     selectedModel = null;
     selectedEffort = null;
@@ -931,9 +1018,10 @@ async function loadModelsForCurrentTool({ refresh = false } = {}) {
   const toolId = selectedTool;
   if (!selectedTool) {
     currentToolModels = [];
+    currentToolBaseReasoning = { kind: "none", label: t("tooling.thinking") };
     currentToolEffortLevels = null;
     currentToolReasoningKind = "none";
-    currentToolReasoningLabel = "Thinking";
+    currentToolReasoningLabel = t("tooling.thinking");
     currentToolReasoningDefault = null;
     selectedModel = null;
     selectedEffort = null;
@@ -948,21 +1036,22 @@ async function loadModelsForCurrentTool({ refresh = false } = {}) {
     const data = await fetchModelResponse(toolId, { refresh });
     if (selectedTool !== toolId) return;
     currentToolModels = data.models || [];
-    currentToolReasoningKind =
-      data.reasoning?.kind || (data.effortLevels ? "enum" : "toggle");
-    currentToolReasoningLabel = data.reasoning?.label || "Thinking";
-    currentToolReasoningDefault = data.reasoning?.default || null;
-    currentToolEffortLevels =
-      currentToolReasoningKind === "enum"
-        ? data.reasoning?.levels || data.effortLevels || []
-        : null;
-    thinkingToggle.textContent = currentToolReasoningLabel;
+    currentToolBaseReasoning =
+      cloneReasoningState(data.reasoning)
+      || (data.effortLevels
+        ? {
+          kind: "enum",
+          label: t("tooling.thinking"),
+          levels: data.effortLevels || [],
+          default: data.effortLevels?.[0] || null,
+        }
+        : { kind: "none", label: t("tooling.thinking") });
 
     // Populate model dropdown
     inlineModelSelect.innerHTML = "";
     const defaultOpt = document.createElement("option");
     defaultOpt.value = "";
-    defaultOpt.textContent = "default";
+    defaultOpt.textContent = t("tooling.defaultModel");
     inlineModelSelect.appendChild(defaultOpt);
     for (const m of currentToolModels) {
       const opt = document.createElement("option");
@@ -984,56 +1073,11 @@ async function loadModelsForCurrentTool({ refresh = false } = {}) {
       selectedModel = "";
     }
     inlineModelSelect.style.display = currentToolModels.length > 0 ? "" : "none";
-
-    if (currentToolReasoningKind === "enum") {
-      thinkingToggle.style.display = "none";
-      effortSelect.style.display = "";
-      effortSelect.innerHTML = "";
-      for (const level of currentToolEffortLevels) {
-        const opt = document.createElement("option");
-        opt.value = level;
-        opt.textContent = level;
-        effortSelect.appendChild(opt);
-      }
-
-      selectedEffort = sessionPreferences?.hasEffort
-        ? sessionPreferences.effort
-        : (localStorage.getItem(`selectedEffort_${toolId}`) || "");
-      const currentModelData = currentToolModels.find((m) => m.id === selectedModel);
-      if (selectedEffort && currentToolEffortLevels.includes(selectedEffort)) {
-        effortSelect.value = selectedEffort;
-      } else if (currentModelData?.defaultEffort) {
-        effortSelect.value = currentModelData.defaultEffort;
-        selectedEffort = currentModelData.defaultEffort;
-      } else if (
-        currentToolReasoningDefault
-        && currentToolEffortLevels.includes(currentToolReasoningDefault)
-      ) {
-        effortSelect.value = currentToolReasoningDefault;
-        selectedEffort = currentToolReasoningDefault;
-      } else if (currentToolModels[0]?.defaultEffort) {
-        effortSelect.value = currentToolModels[0].defaultEffort;
-        selectedEffort = currentToolModels[0].defaultEffort;
-      } else if (currentToolEffortLevels[0]) {
-        effortSelect.value = currentToolEffortLevels[0];
-        selectedEffort = currentToolEffortLevels[0];
-      }
-    } else if (currentToolReasoningKind === "toggle") {
-      thinkingToggle.style.display = "";
-      effortSelect.style.display = "none";
-      selectedEffort = null;
-      if (sessionPreferences?.hasThinking) {
-        thinkingEnabled = sessionPreferences.thinking;
-      }
-      updateThinkingUI();
-    } else {
-      thinkingToggle.style.display = "none";
-      effortSelect.style.display = "none";
-      selectedEffort = null;
-    }
+    applyCurrentModelReasoningUi({ sessionPreferences });
     queueRuntimeSelectionSync();
   } catch {
     currentToolModels = [];
+    currentToolBaseReasoning = { kind: "none", label: t("tooling.thinking") };
     currentToolEffortLevels = null;
     currentToolReasoningKind = "none";
     inlineModelSelect.style.display = "none";
@@ -1045,14 +1089,7 @@ async function loadModelsForCurrentTool({ refresh = false } = {}) {
 inlineModelSelect.addEventListener("change", () => {
   selectedModel = inlineModelSelect.value;
   if (selectedTool) localStorage.setItem(`selectedModel_${selectedTool}`, selectedModel);
-  // Update default effort when model changes (enum reasoning tools)
-  if (currentToolReasoningKind === "enum" && selectedModel) {
-    const modelData = currentToolModels.find((m) => m.id === selectedModel);
-    if (modelData?.defaultEffort && !localStorage.getItem(`selectedEffort_${selectedTool}`)) {
-      effortSelect.value = modelData.defaultEffort;
-      selectedEffort = modelData.defaultEffort;
-    }
-  }
+  applyCurrentModelReasoningUi({ preserveCurrentSelection: true });
   queueRuntimeSelectionSync();
   persistCurrentSessionToolPreferences();
 });
@@ -1092,7 +1129,7 @@ saveToolConfigBtn.addEventListener("click", saveSimpleToolConfig);
 copyProviderPromptBtn.addEventListener("click", async () => {
   try {
     await copyText(buildProviderBasePrompt());
-    updateCopyButtonLabel(copyProviderPromptBtn, "Copied");
+    updateCopyButtonLabel(copyProviderPromptBtn, t("action.copied"));
   } catch (err) {
     console.warn("[copy] Failed to copy provider prompt:", err.message);
   }
@@ -1107,11 +1144,11 @@ if (forkSessionBtn) {
 }
 
 if (importAllCodexBtn) {
-  importAllCodexBtn.addEventListener("click", importAllCodexSessionsFromUi);
+  importAllCodexBtn.addEventListener("click", importAllExternalSessionsFromUi);
 }
 
 if (importSessionCodexBtn) {
-  importSessionCodexBtn.addEventListener("click", importCurrentCodexSessionFromUi);
+  importSessionCodexBtn.addEventListener("click", importCurrentExternalSessionFromUi);
 }
 
 document.addEventListener("keydown", (e) => {
