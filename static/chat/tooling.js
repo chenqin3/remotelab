@@ -365,12 +365,35 @@ function buildProviderBasePrompt() {
 function updateCopyButtonLabel(button, label) {
   if (!button) return;
   const original = button.dataset.originalLabel || button.textContent;
+  const originalTitle = button.dataset.originalTitle || button.title || "";
   button.dataset.originalLabel = original;
+  button.dataset.originalTitle = originalTitle;
   button.textContent = label;
   window.clearTimeout(button._copyResetTimer);
   button._copyResetTimer = window.setTimeout(() => {
     button.textContent = button.dataset.originalLabel || original;
+    button.title = button.dataset.originalTitle || originalTitle;
   }, 1400);
+}
+
+function updateActionButtonLabel(button, label, {
+  title = "",
+  durationMs = 1800,
+} = {}) {
+  if (!button) return;
+  const original = button.dataset.originalLabel || button.textContent;
+  const originalTitle = button.dataset.originalTitle || button.title || "";
+  button.dataset.originalLabel = original;
+  button.dataset.originalTitle = originalTitle;
+  button.textContent = label;
+  if (title) {
+    button.title = title;
+  }
+  window.clearTimeout(button._copyResetTimer);
+  button._copyResetTimer = window.setTimeout(() => {
+    button.textContent = button.dataset.originalLabel || original;
+    button.title = button.dataset.originalTitle || originalTitle;
+  }, durationMs);
 }
 
 function resetHeaderActionButton(button) {
@@ -379,6 +402,9 @@ function resetHeaderActionButton(button) {
   window.clearTimeout(button._copyResetTimer);
   if (button.dataset.originalLabel) {
     button.textContent = button.dataset.originalLabel;
+  }
+  if (button.dataset.originalTitle) {
+    button.title = button.dataset.originalTitle;
   }
 }
 
@@ -402,6 +428,201 @@ function syncForkButton() {
   const session = getCurrentSession();
   const activity = getSessionActivity(session);
   forkSessionBtn.disabled = !session || activity.run.state === "running" || activity.compact.state === "pending";
+}
+
+let isImportingAllCodex = false;
+let importingCodexSessionId = null;
+
+function countCodexImportSkipped(historySkipped = [], reason = "") {
+  return historySkipped.filter((entry) => entry?.reason === reason).length;
+}
+
+function getCodexImportMetrics(result = {}) {
+  const importedSessions = Array.isArray(result?.imported) ? result.imported : [];
+  const historyImported = Array.isArray(result?.historyImported) ? result.historyImported : [];
+  const historyBaselined = Array.isArray(result?.historyBaselined) ? result.historyBaselined : [];
+  const historySkipped = Array.isArray(result?.historySkipped) ? result.historySkipped : [];
+  const appendedEventCount = historyImported.reduce((total, entry) => {
+    const count = Number.isInteger(entry?.appendedEventCount) ? entry.appendedEventCount : 0;
+    return total + count;
+  }, 0);
+  return {
+    importedSessions,
+    historyImported,
+    historyBaselined,
+    historySkipped,
+    importedSessionCount: importedSessions.length,
+    historyImportedCount: historyImported.length,
+    historyBaselinedCount: historyBaselined.length,
+    appendedEventCount,
+    upToDateCount: countCodexImportSkipped(historySkipped, "history-up-to-date"),
+    divergedCount: countCodexImportSkipped(historySkipped, "history-diverged"),
+    rewoundCount: countCodexImportSkipped(historySkipped, "source-rewound"),
+    noHistoryCount: countCodexImportSkipped(historySkipped, "no-history-events"),
+  };
+}
+
+function buildCodexImportFeedback(result, { single = false } = {}) {
+  const metrics = getCodexImportMetrics(result);
+
+  if (metrics.importedSessionCount > 0 || metrics.historyImportedCount > 0) {
+    const details = [];
+    if (metrics.importedSessionCount > 0) {
+      details.push(`${metrics.importedSessionCount} new session${metrics.importedSessionCount === 1 ? "" : "s"}`);
+    }
+    if (metrics.historyImportedCount > 0) {
+      details.push(`${metrics.historyImportedCount} transcript update${metrics.historyImportedCount === 1 ? "" : "s"}`);
+    }
+    if (metrics.appendedEventCount > 0) {
+      details.push(`+${metrics.appendedEventCount} event${metrics.appendedEventCount === 1 ? "" : "s"}`);
+    }
+    return {
+      label: "Updated",
+      title: details.join(" · "),
+    };
+  }
+
+  if (metrics.historyBaselinedCount > 0) {
+    return {
+      label: "Synced",
+      title: `Established transcript tracking for ${metrics.historyBaselinedCount} session${metrics.historyBaselinedCount === 1 ? "" : "s"}`,
+    };
+  }
+
+  if (single) {
+    if (metrics.divergedCount > 0) {
+      return {
+        label: "Skipped",
+        title: "RemoteLab already has newer local history than the linked Codex log.",
+      };
+    }
+    if (metrics.rewoundCount > 0) {
+      return {
+        label: "Skipped",
+        title: "The linked Codex log is shorter than the imported transcript history.",
+      };
+    }
+    if (metrics.noHistoryCount > 0) {
+      return {
+        label: "Empty",
+        title: "The linked Codex log does not contain importable transcript events yet.",
+      };
+    }
+    if (metrics.upToDateCount > 0) {
+      return {
+        label: "Current",
+        title: "This session already has the latest imported Codex transcript history.",
+      };
+    }
+  }
+
+  return {
+    label: single ? "Current" : "No change",
+    title: single
+      ? "No new Codex transcript history was found for this session."
+      : "No new Codex sessions or transcript updates were found.",
+  };
+}
+
+function syncCodexImportButtons() {
+  if (importAllCodexBtn) {
+    const visible = !visitorMode;
+    importAllCodexBtn.style.display = visible ? "" : "none";
+    if (!visible) {
+      resetHeaderActionButton(importAllCodexBtn);
+    } else {
+      importAllCodexBtn.disabled = isImportingAllCodex;
+    }
+  }
+
+  if (!importSessionCodexBtn) return;
+
+  const session = getCurrentSession();
+  const visible = !visitorMode && !!session?.id && !!session?.codexThreadId;
+  importSessionCodexBtn.style.display = visible ? "" : "none";
+  if (!visible) {
+    resetHeaderActionButton(importSessionCodexBtn);
+    return;
+  }
+
+  const activity = getSessionActivity(session);
+  const busy = isSessionBusy(session) || session?.archived === true;
+  importSessionCodexBtn.disabled =
+    importingCodexSessionId === session.id
+    || !session
+    || busy
+    || activity.compact.state === "pending";
+}
+
+async function importAllCodexSessionsFromUi() {
+  if (visitorMode || isImportingAllCodex || !importAllCodexBtn) return;
+
+  const original = importAllCodexBtn.dataset.originalLabel || importAllCodexBtn.textContent;
+  importAllCodexBtn.dataset.originalLabel = original;
+  isImportingAllCodex = true;
+  importAllCodexBtn.disabled = true;
+  importAllCodexBtn.textContent = "Importing...";
+
+  try {
+    const data = await dispatchAction({ action: "import_codex_all" });
+    if (!data?.result) {
+      updateActionButtonLabel(importAllCodexBtn, "Failed", {
+        title: "Failed to import Codex sessions. Check the server logs for details.",
+      });
+      return;
+    }
+    const feedback = buildCodexImportFeedback(data.result);
+    updateActionButtonLabel(importAllCodexBtn, feedback.label, {
+      title: feedback.title,
+    });
+  } finally {
+    isImportingAllCodex = false;
+    syncCodexImportButtons();
+  }
+}
+
+async function importCurrentCodexSessionFromUi() {
+  const session = getCurrentSession();
+  if (
+    visitorMode
+    || !session?.id
+    || !session?.codexThreadId
+    || importingCodexSessionId
+    || !importSessionCodexBtn
+  ) {
+    return;
+  }
+
+  const original = importSessionCodexBtn.dataset.originalLabel || importSessionCodexBtn.textContent;
+  importSessionCodexBtn.dataset.originalLabel = original;
+  importingCodexSessionId = session.id;
+  importSessionCodexBtn.disabled = true;
+  importSessionCodexBtn.textContent = "Importing...";
+
+  try {
+    const data = await dispatchAction({
+      action: "import_codex_session",
+      sessionId: session.id,
+    });
+    if (currentSessionId !== session.id) {
+      return;
+    }
+    if (!data?.result) {
+      updateActionButtonLabel(importSessionCodexBtn, "Failed", {
+        title: "Failed to import Codex transcript history for this session.",
+      });
+      return;
+    }
+    const feedback = buildCodexImportFeedback(data.result, { single: true });
+    updateActionButtonLabel(importSessionCodexBtn, feedback.label, {
+      title: feedback.title,
+    });
+  } finally {
+    if (importingCodexSessionId === session.id) {
+      importingCodexSessionId = null;
+    }
+    syncCodexImportButtons();
+  }
 }
 
 async function shareCurrentSessionSnapshot() {
@@ -883,6 +1104,14 @@ if (shareSnapshotBtn) {
 
 if (forkSessionBtn) {
   forkSessionBtn.addEventListener("click", forkCurrentSession);
+}
+
+if (importAllCodexBtn) {
+  importAllCodexBtn.addEventListener("click", importAllCodexSessionsFromUi);
+}
+
+if (importSessionCodexBtn) {
+  importSessionCodexBtn.addEventListener("click", importCurrentCodexSessionFromUi);
 }
 
 document.addEventListener("keydown", (e) => {

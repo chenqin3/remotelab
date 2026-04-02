@@ -32,6 +32,7 @@ Usage:
   remotelab stop                     Stop all services
   remotelab restart [service]        Restart services (chat|tunnel|all)
   remotelab chat                     Run chat server in foreground
+  remotelab import-codex             Import existing Codex threads into RemoteLab
   remotelab generate-token           Generate a new access token
   remotelab set-password             Set username & password for login
   remotelab --help                   Show this help message
@@ -63,6 +64,14 @@ switch (command) {
 
   case 'chat':
     await import(scriptPath('chat-server.mjs'));
+    break;
+
+  case 'import-codex':
+    try {
+      execFileSync('node', [scriptPath('scripts/import-codex-sessions.mjs')], { stdio: 'inherit' });
+    } catch (err) {
+      process.exit(err.status ?? 1);
+    }
     break;
 
   case 'generate-token': {

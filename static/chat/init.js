@@ -24,6 +24,7 @@ function applyVisitorMode() {
   }
   syncForkButton();
   syncShareButton();
+  syncCodexImportButtons();
 }
 
 // ---- Init ----
@@ -60,6 +61,7 @@ async function initApp() {
   syncAddToolModal();
   syncForkButton();
   syncShareButton();
+  syncCodexImportButtons();
   if (visitorMode) {
     await bootstrapViaHttp();
     connect();

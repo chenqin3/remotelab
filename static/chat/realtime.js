@@ -269,6 +269,40 @@ async function dispatchAction(msg) {
         });
         await refreshCurrentSession();
         return true;
+      case "import_codex_all": {
+        const data = await fetchJsonOrRedirect("/api/codex/import", {
+          method: "POST",
+        });
+        await fetchSessionsList();
+        if (archivedSessionsLoaded) {
+          await fetchArchivedSessions().catch(() => {});
+        }
+        if (currentSessionId) {
+          await refreshCurrentSession().catch(() => {});
+        } else {
+          renderSessionList();
+        }
+        return data;
+      }
+      case "import_codex_session": {
+        if (!msg.sessionId) return false;
+        const data = await fetchJsonOrRedirect(`/api/sessions/${encodeURIComponent(msg.sessionId)}/import-codex`, {
+          method: "POST",
+        });
+        if (data.session) {
+          const session = upsertSession(data.session) || data.session;
+          renderSessionList();
+          if (currentSessionId === session.id) {
+            applyAttachedSessionState(session.id, session);
+          }
+        }
+        if (currentSessionId === msg.sessionId) {
+          await refreshCurrentSession().catch(() => {});
+        } else {
+          await refreshSidebarSession(msg.sessionId).catch(() => {});
+        }
+        return data;
+      }
       default:
         return false;
     }
@@ -383,6 +417,7 @@ function updateStatus(connState, session = getCurrentSession()) {
     sendBtn.style.display = "";
     sendBtn.disabled = !currentSessionId || archived;
     sendBtn.title = "Send";
+    syncCodexImportButtons();
     return;
   }
   const visualStatus = getSessionVisualStatus(session);
@@ -426,6 +461,7 @@ function updateStatus(connState, session = getCurrentSession()) {
   }
   syncForkButton();
   syncShareButton();
+  syncCodexImportButtons();
 }
 
 // ---- Message rendering ----
@@ -450,6 +486,7 @@ function showEmpty() {
   }
   syncForkButton();
   syncShareButton();
+  syncCodexImportButtons();
 }
 
 function scrollToBottom() {

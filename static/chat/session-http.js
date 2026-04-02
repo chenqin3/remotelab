@@ -660,6 +660,7 @@ function applyAttachedSessionState(id, session) {
   syncBrowserState();
   syncForkButton();
   syncShareButton();
+  syncCodexImportButtons();
 }
 
 async function fetchSessionState(sessionId) {

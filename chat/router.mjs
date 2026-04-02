@@ -41,6 +41,10 @@ import {
   updateSessionRuntimePreferences,
 } from './session-manager.mjs';
 import {
+  importCodexSessionById,
+  importCodexSessions,
+} from './codex-import.mjs';
+import {
   normalizeSessionWorkflowPriority,
   normalizeSessionWorkflowState,
 } from './session-workflow-state.mjs';
@@ -81,6 +85,7 @@ import {
 } from './middleware.mjs';
 import { pathExists, statOrNull } from './fs-utils.mjs';
 import { broadcastAll } from './ws-clients.mjs';
+import { broadcastOwners } from './ws-clients.mjs';
 
 // Paths (files are read from disk on each request for hot-reload)
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -846,12 +851,14 @@ function serializeJsonForScript(value) {
 
 function isOwnerOnlyRoute(pathname, method) {
   if (pathname === '/api/sessions' && (method === 'GET' || method === 'POST')) return true;
+  if (pathname === '/api/codex/import' && method === 'POST') return true;
   if (pathname === '/api/board' && method === 'GET') return true;
   if (pathname === '/api/board/rebuild' && method === 'POST') return true;
   if (pathname === '/api/task-board' && method === 'GET') return true;
   if (pathname === '/api/task-board/rebuild' && method === 'POST') return true;
   if (pathname.startsWith('/api/sessions/') && pathname.endsWith('/share') && method === 'POST') return true;
   if (pathname.startsWith('/api/sessions/') && pathname.endsWith('/fork') && method === 'POST') return true;
+  if (pathname.startsWith('/api/sessions/') && pathname.endsWith('/import-codex') && method === 'POST') return true;
   if (pathname.startsWith('/api/sessions/') && method === 'PATCH') return true;
   if (pathname === '/api/models' && method === 'GET') return true;
   if (pathname === '/api/tools' && (method === 'GET' || method === 'POST')) return true;
@@ -1265,6 +1272,17 @@ export async function handleRequest(req, res) {
     return;
   }
 
+  if (pathname === '/api/codex/import' && req.method === 'POST') {
+    if (authSession?.role === 'visitor') {
+      writeJson(res, 403, { error: 'Owner access required' });
+      return;
+    }
+    const result = await importCodexSessions();
+    broadcastOwners({ type: 'sessions_invalidated' });
+    writeJson(res, 200, { result });
+    return;
+  }
+
   if (pathname.startsWith('/api/sessions/') && req.method === 'PATCH') {
     const parts = pathname.split('/').filter(Boolean);
     const sessionId = parts[2];
@@ -1423,6 +1441,30 @@ export async function handleRequest(req, res) {
         const statusCode = error?.code === 'SESSION_ARCHIVED' ? 409 : 400;
         writeJson(res, statusCode, { error: error.message || 'Failed to submit message' });
       }
+      return;
+    }
+
+    if (parts.length === 4 && parts[0] === 'api' && parts[1] === 'sessions' && sessionId && action === 'import-codex') {
+      if (authSession?.role === 'visitor') {
+        writeJson(res, 403, { error: 'Owner access required' });
+        return;
+      }
+      if (!requireSessionAccess(res, authSession, sessionId)) return;
+      const result = await importCodexSessionById(sessionId);
+      if (!result.ok) {
+        const statusCode = result.code === 'SESSION_NOT_FOUND'
+          ? 404
+          : (result.code === 'NO_CODEX_THREAD' ? 409 : 400);
+        writeJson(res, statusCode, { error: result.error || 'Unable to import Codex history' });
+        return;
+      }
+      const session = await getSessionForClient(sessionId);
+      broadcastOwners({ type: 'session_invalidated', sessionId });
+      broadcastOwners({ type: 'sessions_invalidated' });
+      writeJson(res, 200, {
+        result,
+        session: session ? stripBoardDataFromSession(session) : null,
+      });
       return;
     }
 

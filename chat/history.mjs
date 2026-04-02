@@ -168,9 +168,6 @@ function serializeEventForIndex(event, options = {}) {
 }
 
 async function loadMeta(sessionId) {
-  if (metaCache.has(sessionId)) {
-    return clone(metaCache.get(sessionId));
-  }
   const meta = await readJson(sessionMetaPath(sessionId), emptyMeta());
   metaCache.set(sessionId, meta);
   return clone(meta);

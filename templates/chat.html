@@ -176,6 +176,10 @@ body {
   color: var(--text);
   border-color: var(--border-strong);
 }
+.header-refresh-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
 .header-refresh-btn.ready {
   color: var(--notice);
   border-color: color-mix(in srgb, var(--notice) 28%, var(--border));
@@ -1397,6 +1401,7 @@ body {
   line-height: 1.4; white-space: nowrap; flex-shrink: 0; font-family: inherit;
 }
 .compact-btn:hover { border-color: var(--border-strong); color: var(--text-secondary); }
+.compact-btn:disabled { opacity: 0.6; cursor: wait; }
 .input-config-row .img-btn {
   width: 26px; height: 26px; border-radius: 5px; border: 1px solid var(--border);
   background: transparent; color: var(--text-muted); font-size: 14px;
@@ -1842,6 +1847,7 @@ body.visitor-mode .gesture-pill { display: none !important; }
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-header">
         <h2>RemoteLab</h2>
+        <button class="header-refresh-btn" id="importAllCodexBtn" type="button" title="Import new Codex sessions and transcript history">Import</button>
         <button class="header-btn" id="closeSidebar" title="Close sidebar" aria-label="Close sidebar" data-icon="close">&#x2715;</button>
       </div>
       <div class="sidebar-tabs">
@@ -1923,6 +1929,7 @@ body.visitor-mode .gesture-pill { display: none !important; }
             <button class="thinking-toggle" id="thinkingToggle" disabled>Thinking</button>
             <select class="effort-select" id="effortSelect" disabled style="display:none"></select>
             <button class="img-btn" id="imgBtn" disabled title="Attach media" aria-label="Attach media" data-icon="attach">&#128247;</button>
+            <button class="compact-btn" id="importSessionCodexBtn" type="button" title="Import new Codex transcript history for this session" style="display:none">Import</button>
           </div>
           <div class="input-config-group right">
             <span id="contextTokens" style="display:none"></span>
