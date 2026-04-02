@@ -47,6 +47,9 @@ async function cleanEnv(toolId, manifest = {}, options = {}) {
 
 function captureResume(run, parsed) {
   if (!run || !parsed || typeof parsed !== 'object') return null;
+  if (parsed.type === 'result' && parsed.is_error === true) {
+    return null;
+  }
   if (parsed.session_id) {
     return {
       claudeSessionId: parsed.session_id,
@@ -131,10 +134,11 @@ async function main() {
     thinking: manifest.options?.thinking,
     model: manifest.options?.model,
     effort: manifest.options?.effort,
+    commandOverride: manifest.options?.commandOverride,
   });
 
   const proc = spawn(await resolveCommand(command), args, {
-    cwd: resolveCwd(manifest.folder),
+    cwd: resolveCwd(manifest.options?.cwdOverride || manifest.folder),
     stdio: ['ignore', 'pipe', 'pipe'],
     env: await cleanEnv(manifest.tool, manifest, { runtimeFamily, envOverrides }),
   });

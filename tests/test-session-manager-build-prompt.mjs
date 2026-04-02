@@ -71,10 +71,30 @@ const resumedPrompt = await buildPrompt(
   {},
 );
 
-assert.match(resumedPrompt, /<private>[\s\S]*lightweight external context hook/);
-assert.match(resumedPrompt, /Current user message:/);
-assert.doesNotMatch(resumedPrompt, /Memory System — Pointer-First Activation/);
-assert.match(resumedPrompt, /Agent 更像执行器，Manager 负责统一任务语义和边界/);
+assert.equal(
+  resumedPrompt,
+  '继续。',
+  'resumed Codex turns should send only the raw user text so desktop codex resume stays identical to RemoteLab input',
+);
+
+const resumedClaudePrompt = await buildPrompt(
+  'session-test-1',
+  {
+    ...baseSession,
+    claudeSessionId: 'claude-session-1',
+  },
+  '继续 Claude 会话。',
+  'claude',
+  'claude',
+  null,
+  {},
+);
+
+assert.equal(
+  resumedClaudePrompt,
+  '继续 Claude 会话。',
+  'resumed Claude turns should send only the raw user text so desktop Claude resume stays identical to RemoteLab input',
+);
 
 const splitPrompt = await buildPrompt(
   'session-test-6',

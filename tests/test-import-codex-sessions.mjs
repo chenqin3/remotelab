@@ -166,6 +166,26 @@ try {
     },
   );
 
+  const hiddenReviewerSessionPath = join(sessionsRoot, 'rollout-hidden-reviewer.jsonl');
+  writeCodexSessionFile(
+    hiddenReviewerSessionPath,
+    {
+      threadId: 'thread-hidden-reviewer',
+      cwd: projectNew,
+      createdAt: '2026-03-15T19:00:00.000Z',
+      events: [
+        {
+          timestamp: '2026-03-15T19:00:05.000Z',
+          type: 'event_msg',
+          payload: {
+            type: 'user_message',
+            message: 'You are RemoteLab\'s hidden end-of-turn completion reviewer.\nJudge only whether the latest assistant reply stopped too early for the current user turn.',
+          },
+        },
+      ],
+    },
+  );
+
   const sessionsPath = join(tempHome, '.config', 'remotelab', 'chat-sessions.json');
   mkdirSync(dirname(sessionsPath), { recursive: true });
   writeFileSync(sessionsPath, JSON.stringify([
@@ -190,6 +210,27 @@ try {
       importedCodexSourceUpdatedAt: '2026-03-15T18:00:05.000Z',
       codexThreadId: 'thread-internal',
     },
+    {
+      id: 'preexisting-hidden-reviewer',
+      folder: projectNew,
+      tool: 'codex',
+      appId: 'chat',
+      sourceId: 'chat',
+      sourceName: 'Imported Codex',
+      name: 'You are RemoteLab\'s hidden end-of-turn completion reviewer.',
+      description: 'Imported existing Codex thread for resume in RemoteLab.',
+      created: '2026-03-15T19:00:00.000Z',
+      updatedAt: '2026-03-15T19:00:05.000Z',
+      importSourceType: 'codex',
+      importedFromCodex: true,
+      importedExternalPath: hiddenReviewerSessionPath,
+      importedExternalHistoryCount: 1,
+      importedExternalSourceUpdatedAt: '2026-03-15T19:00:05.000Z',
+      importedCodexPath: hiddenReviewerSessionPath,
+      importedCodexHistoryCount: 1,
+      importedCodexSourceUpdatedAt: '2026-03-15T19:00:05.000Z',
+      codexThreadId: 'thread-hidden-reviewer',
+    },
   ], null, 2), 'utf8');
 
   const { importCodexSessionById, importCodexSessions } = await import(
@@ -206,12 +247,21 @@ try {
     content: 'polluted internal history',
     timestamp: Date.parse('2026-03-15T18:00:05.000Z'),
   }]);
+  await appendEvents('preexisting-hidden-reviewer', [{
+    type: 'message',
+    role: 'assistant',
+    content: 'polluted hidden reviewer history',
+    timestamp: Date.parse('2026-03-15T19:00:05.000Z'),
+  }]);
 
   const firstRun = await importCodexSessions();
   assert.equal(firstRun.scanned, 3);
   assert.equal(firstRun.imported.length, 2);
-  assert.equal(firstRun.removed.length, 1);
-  assert.equal(firstRun.removed[0]?.sessionId, 'preexisting-internal');
+  assert.equal(firstRun.removed.length, 2);
+  assert.deepEqual(
+    firstRun.removed.map((entry) => entry.sessionId).sort(),
+    ['preexisting-hidden-reviewer', 'preexisting-internal'],
+  );
   assert.equal(firstRun.skipped.length, 1);
   assert.equal(firstRun.skipped[0]?.reason, 'missing-folder');
   assert.equal(firstRun.historyImported.length, 2);
@@ -220,7 +270,9 @@ try {
   const importedSessions = JSON.parse(readFileSync(sessionsPath, 'utf8'));
   assert.equal(importedSessions.length, 2);
   assert.equal(importedSessions.some((session) => session.id === 'preexisting-internal'), false);
+  assert.equal(importedSessions.some((session) => session.id === 'preexisting-hidden-reviewer'), false);
   assert.equal(existsSync(join(tempHome, '.config', 'remotelab', 'chat-history', 'preexisting-internal')), false);
+  assert.equal(existsSync(join(tempHome, '.config', 'remotelab', 'chat-history', 'preexisting-hidden-reviewer')), false);
 
   const byThreadId = new Map(importedSessions.map((session) => [session.codexThreadId, session]));
   const newest = byThreadId.get('thread-new');

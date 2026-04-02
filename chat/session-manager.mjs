@@ -2051,6 +2051,53 @@ function wrapPrivatePromptBlock(text) {
   return ['<private>', normalized, '</private>'].join('\n');
 }
 
+function normalizeRuntimeText(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function shouldUseBareResumeUserMessage(toolId, promptMode, hasResume) {
+  return (toolId === 'codex' || toolId === 'claude') && promptMode === 'default' && hasResume;
+}
+
+function deriveWindowsClaudeCommandFromImportedPath(importedPath) {
+  const normalizedPath = normalizeRuntimeText(importedPath);
+  const match = normalizedPath.match(/^\/mnt\/c\/Users\/([^/]+)\//i);
+  if (!match) return '';
+  return `/mnt/c/Users/${match[1]}/.local/bin/claude.exe`;
+}
+
+async function resolveClaudeImportedRuntime(session = {}) {
+  if (normalizeRuntimeText(session?.importSourceType) !== 'claude') {
+    return {
+      commandOverride: '',
+      cwdOverride: '',
+    };
+  }
+
+  const importedPath = normalizeRuntimeText(session?.importedExternalPath || session?.importedClaudePath);
+  const importedPlatform = normalizeRuntimeText(session?.importedExternalPlatform).toLowerCase();
+  const isWindowsImportedSession = importedPlatform === 'windows'
+    || /^\/mnt\/c\/Users\/[^/]+\/\.claude\//i.test(importedPath);
+  if (!isWindowsImportedSession) {
+    return {
+      commandOverride: '',
+      cwdOverride: '',
+    };
+  }
+
+  const commandCandidate = deriveWindowsClaudeCommandFromImportedPath(importedPath);
+  const commandOverride = commandCandidate && await pathExists(commandCandidate)
+    ? commandCandidate
+    : '';
+  const cwdOverride = normalizeRuntimeText(session?.importedExternalWorkspaceFolder)
+    || normalizeRuntimeText(session?.folder);
+
+  return {
+    commandOverride,
+    cwdOverride,
+  };
+}
+
 export async function buildPrompt(sessionId, session, text, previousTool, effectiveTool, snapshot = null, options = {}) {
   const toolDefinition = await getToolDefinitionAsync(effectiveTool);
   const promptMode = toolDefinition?.promptMode === 'bare-user'
@@ -2076,20 +2123,24 @@ export async function buildPrompt(sessionId, session, text, previousTool, effect
 
   let actualText = text;
   if (promptMode === 'default') {
-    const managerTurnContext = await buildManagerTurnContextText(session, text);
-    const turnPrefix = wrapPrivatePromptBlock(managerTurnContext);
-    const turnSections = [];
-
-    if (continuationContext) {
-      turnSections.push(continuationContext);
-      if (turnPrefix) turnSections.push(turnPrefix);
-      turnSections.push(`Current user message:\n${text}`);
+    if (shouldUseBareResumeUserMessage(effectiveTool, promptMode, hasResume)) {
+      actualText = text;
     } else {
-      if (turnPrefix) turnSections.push(turnPrefix);
-      turnSections.push(`${hasResume ? 'Current user message' : 'User message'}:\n${text}`);
-    }
+      const managerTurnContext = await buildManagerTurnContextText(session, text);
+      const turnPrefix = wrapPrivatePromptBlock(managerTurnContext);
+      const turnSections = [];
 
-    actualText = turnSections.join('\n\n---\n\n');
+      if (continuationContext) {
+        turnSections.push(continuationContext);
+        if (turnPrefix) turnSections.push(turnPrefix);
+        turnSections.push(`Current user message:\n${text}`);
+      } else {
+        if (turnPrefix) turnSections.push(turnPrefix);
+        turnSections.push(`${hasResume ? 'Current user message' : 'User message'}:\n${text}`);
+      }
+
+      actualText = turnSections.join('\n\n---\n\n');
+    }
 
     if (!hasResume) {
       const systemContext = await buildSystemContext({ sessionId });
@@ -3388,6 +3439,9 @@ export async function submitHttpMessage(sessionId, text, images, options = {}) {
     claudeSessionId: persistedClaudeSessionId,
     codexThreadId: persistedCodexThreadId,
   } = resolveResumeState(effectiveTool, session, options);
+  const claudeImportedRuntime = effectiveTool === 'claude'
+    ? await resolveClaudeImportedRuntime(session)
+    : { commandOverride: '', cwdOverride: '' };
 
   const run = await createRun({
     status: {
@@ -3429,6 +3483,8 @@ export async function submitHttpMessage(sessionId, text, images, options = {}) {
         effort: options.effort || undefined,
         claudeSessionId: persistedClaudeSessionId || undefined,
         codexThreadId: persistedCodexThreadId || undefined,
+        commandOverride: claudeImportedRuntime.commandOverride || undefined,
+        cwdOverride: claudeImportedRuntime.cwdOverride || undefined,
       },
     },
   });
@@ -3443,18 +3499,22 @@ export async function submitHttpMessage(sessionId, text, images, options = {}) {
   }
 
   if (options.recordUserMessage !== false) {
+    const toolDefinition = await getToolDefinitionAsync(effectiveTool);
+    const promptMode = toolDefinition?.promptMode === 'bare-user'
+      ? 'bare-user'
+      : 'default';
+    const hasResume = !!(persistedCodexThreadId || persistedClaudeSessionId);
     const userEvent = messageEvent('user', recordedUserText, imageRefs.length > 0 ? imageRefs : undefined, {
       requestId,
       runId: run.id,
       ...(sourceContext ? { sourceContext } : {}),
     });
     await appendEvent(sessionId, userEvent);
-
-    const toolDefinition = await getToolDefinitionAsync(effectiveTool);
-    const promptMode = toolDefinition?.promptMode === 'bare-user'
-      ? 'bare-user'
-      : 'default';
-    if (promptMode === 'default') {
+    const shouldRecordManagerContext = (
+      promptMode === 'default'
+      && !shouldUseBareResumeUserMessage(effectiveTool, promptMode, hasResume)
+    );
+    if (shouldRecordManagerContext) {
       const managerTurnContext = await buildManagerTurnContextText(session, normalizedText);
       if (managerTurnContext) {
         await appendEvent(sessionId, managerContextEvent(managerTurnContext, {

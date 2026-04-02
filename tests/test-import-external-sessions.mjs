@@ -24,6 +24,7 @@ try {
 
   const claudeProjectsRoot = join(tempHome, '.claude', 'projects', 'demo-project');
   const claudeSessionPath = join(claudeProjectsRoot, 'claude-session-1.jsonl');
+  const hiddenClaudeSessionPath = join(claudeProjectsRoot, 'claude-session-hidden.jsonl');
 
   writeClaudeSessionFile(claudeSessionPath, [
     {
@@ -52,6 +53,18 @@ try {
           input_tokens: 120,
           output_tokens: 18,
         },
+      },
+    },
+  ]);
+  writeClaudeSessionFile(hiddenClaudeSessionPath, [
+    {
+      type: 'user',
+      timestamp: '2026-03-20T01:01:00.000Z',
+      cwd: projectDir,
+      sessionId: 'claude-session-hidden',
+      message: {
+        role: 'user',
+        content: 'You are RemoteLab\'s hidden end-of-turn completion reviewer.\nJudge only whether the latest assistant reply stopped too early for the current user turn.',
       },
     },
   ]);
@@ -84,6 +97,8 @@ try {
   assert.equal(session.importedFromClaude, true);
   assert.equal(session.sourceName, 'Imported Claude Code');
   assert.equal(session.folder, projectDir);
+  assert.equal(session.importedExternalWorkspaceFolder, projectDir);
+  assert.equal(session.importedExternalOriginalFolder, projectDir);
 
   const importedHistory = await loadHistory(session.id);
   assert.deepEqual(

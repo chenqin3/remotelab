@@ -39,6 +39,7 @@ const REMOTELAB_INTERNAL_PROMPT_PREFIXES = [
   'You are naming a developer session. Be concise and literal.',
   'You are updating RemoteLab workflow state for a developer session.',
   'You are updating backend-owned task memory for a RemoteLab session.',
+  'You are RemoteLab\'s hidden end-of-turn completion reviewer.',
 ];
 const IMPORT_PROVIDERS = {
   claude: {
@@ -408,8 +409,8 @@ function selectImportedPromptText(record) {
   return '';
 }
 
-function isInternalCodexManagementRecord(record) {
-  if (record?.provider !== 'codex') return false;
+function isInternalManagementRecord(record) {
+  if (!record || typeof record !== 'object') return false;
   return isRemoteLabInternalPrompt(record?.firstUserMessage) || isRemoteLabInternalPrompt(record?.latestUserMessage);
 }
 
@@ -596,7 +597,7 @@ export async function scanCodexSessions(options = {}) {
     });
     for (const filePath of files) {
       const parsed = await parseCodexSessionFile(filePath);
-      if (parsed && !isInternalCodexManagementRecord(parsed)) records.push(parsed);
+      if (parsed && !isInternalManagementRecord(parsed)) records.push(parsed);
     }
   }
 
@@ -759,7 +760,7 @@ export async function scanClaudeSessions(options = {}) {
     });
     for (const filePath of files) {
       const parsed = await parseClaudeSessionFile(filePath);
-      if (parsed) records.push(parsed);
+      if (parsed && !isInternalManagementRecord(parsed)) records.push(parsed);
     }
   }
 
@@ -810,6 +811,8 @@ function buildSyncMetadataPatch(record, importedCount) {
     importedExternalSourceUpdatedAt: record.updatedAt || '',
     importedExternalHistoryCount: importedCount,
     importedExternalPlatform: record.platform || '',
+    importedExternalWorkspaceFolder: record.folder || '',
+    importedExternalOriginalFolder: record.originalFolder || record.folder || '',
   };
   if (record.updatedAt) {
     patch.importedExternalLastSyncedAt = new Date().toISOString();
@@ -886,8 +889,17 @@ function isImportedCodexSessionMeta(sessionMeta) {
     && normalizeInlineText(sessionMeta.sourceName) === IMPORT_PROVIDERS.codex.sourceName;
 }
 
+function isImportedProviderSessionMeta(sessionMeta) {
+  if (!(sessionMeta && typeof sessionMeta === 'object')) return false;
+  const provider = inferProviderFromSession(sessionMeta);
+  const providerConfig = getProviderConfig(provider);
+  if (!providerConfig) return false;
+  if (sessionMeta[providerConfig.importedFlag] === true) return true;
+  return normalizeInlineText(sessionMeta.sourceName) === providerConfig.sourceName;
+}
+
 function isLikelyInternalImportedSessionMeta(sessionMeta) {
-  if (!isImportedCodexSessionMeta(sessionMeta)) return false;
+  if (!isImportedProviderSessionMeta(sessionMeta)) return false;
   if (isRemoteLabInternalPrompt(sessionMeta?.name)) return true;
   return isRemoteLabInternalPrompt(sessionMeta?.description);
 }
@@ -1076,14 +1088,15 @@ export async function importExternalSessions(options = {}) {
       let removalReason = shouldRemove ? 'internal-management-thread' : '';
       let provider = inferProviderFromSession(session);
       let threadId = '';
-      if (!shouldRemove && isImportedCodexSessionMeta(session)) {
+      if (!shouldRemove && isImportedProviderSessionMeta(session)) {
         const resolvedRecord = await resolveImportedRecordForSession(session, options);
-        shouldRemove = isInternalCodexManagementRecord(resolvedRecord);
+        shouldRemove = isInternalManagementRecord(resolvedRecord);
         removalReason = shouldRemove ? 'internal-management-thread' : '';
       }
       if (shouldRemove) {
         provider = provider || 'codex';
-        threadId = normalizeInlineText(session?.codexThreadId);
+        const providerConfig = getProviderConfig(provider);
+        threadId = normalizeInlineText(providerConfig ? session?.[providerConfig.resumeField] : '');
         removed.push({
           sessionId: session.id,
           provider,
@@ -1162,6 +1175,8 @@ export async function importExternalSessions(options = {}) {
         importedExternalHistoryCount: 0,
         importedExternalSourceUpdatedAt: record.updatedAt,
         importedExternalPlatform: record.platform || '',
+        importedExternalWorkspaceFolder: record.folder || '',
+        importedExternalOriginalFolder: record.originalFolder || record.folder || '',
         [providerConfig.resumeField]: record.threadId,
         [providerConfig.importedFlag]: true,
         [providerConfig.legacyPathField]: record.filePath,

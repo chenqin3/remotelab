@@ -105,7 +105,9 @@ function shouldStripVisibleMessageAttachments(event, mirroredAttachmentSeqs) {
 function isIgnoredStatusEvent(event) {
   if (event?.type !== 'status') return false;
   const content = typeof event.content === 'string' ? event.content.trim().toLowerCase() : '';
-  return content === 'thinking' || content === 'completed';
+  return content === 'thinking'
+    || content === 'completed'
+    || content.startsWith('thread started (');
 }
 
 function isHiddenEvent(event) {
@@ -183,6 +185,26 @@ function pushVisibleEvent(target, event, { stripAttachments = false } = {}) {
     delete next.images;
   }
   target.push(next);
+}
+
+function projectDisplayTurn(turn) {
+  const user = stripDeferredBodyFields(turn?.user);
+  const body = Array.isArray(turn?.body) ? [...turn.body] : [];
+  if (!user) {
+    return { user: null, body };
+  }
+
+  if (user?.providerPromptMode === 'codex-resume-default') {
+    const managerContextIndex = body.findIndex((event) => event?.type === 'manager_context');
+    if (managerContextIndex >= 0) {
+      body.splice(managerContextIndex, 1);
+    }
+  }
+
+  return {
+    user,
+    body,
+  };
 }
 
 function emitSegmentedTurnBody(target, bodyEvents, { sessionRunning = false, mirroredAttachmentSeqs = null } = {}) {
@@ -266,9 +288,11 @@ function findTurnForBlockRange(history = [], startSeq = 0, endSeq = 0) {
 
 function flushTurnInto(target, turn, { sessionRunning = false } = {}) {
   if (!turn?.user) return;
-  target.push(stripDeferredBodyFields(turn.user));
+  const projectedTurn = projectDisplayTurn(turn);
+  if (!projectedTurn.user) return;
+  target.push(projectedTurn.user);
 
-  const bodyEvents = getTurnEventsWithoutIgnoredStatuses(turn.body);
+  const bodyEvents = getTurnEventsWithoutIgnoredStatuses(projectedTurn.body);
   if (bodyEvents.length === 0) return;
 
   const mirroredAttachmentSourceEvents = collectMirroredAttachmentSourceEvents(bodyEvents);

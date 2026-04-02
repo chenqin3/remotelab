@@ -259,6 +259,46 @@ assert.equal(
   'transport-only thinking markers should stay omitted from the folded block payload',
 );
 
+const codexResumeHistory = [
+  {
+    seq: 1,
+    type: 'message',
+    role: 'user',
+    content: '请只回复：personal-codex-home-ok',
+    providerPromptMode: 'codex-resume-default',
+  },
+  {
+    seq: 2,
+    type: 'manager_context',
+    role: 'system',
+    content: 'Manager note: hidden context here.',
+  },
+  {
+    seq: 3,
+    type: 'status',
+    role: 'system',
+    content: 'Thread started (thread-123)',
+  },
+  {
+    seq: 4,
+    type: 'message',
+    role: 'assistant',
+    content: 'personal-codex-home-ok',
+  },
+];
+
+const codexResumeDisplay = buildSessionDisplayEvents(codexResumeHistory, { sessionRunning: false });
+assert.deepEqual(
+  codexResumeDisplay.map((event) => event.type),
+  ['message', 'message'],
+  'Codex resume turns should fold manager context into the visible user message and omit transport-only thread started status',
+);
+assert.equal(
+  codexResumeDisplay[0].content,
+  '请只回复：personal-codex-home-ok',
+  'resume display should keep showing the original user text for imported Codex resume turns',
+);
+
 const managerContextHistory = [
   { seq: 1, type: 'message', role: 'user', content: '继续这个讨论' },
   { seq: 2, type: 'manager_context', role: 'system', content: 'Manager note: keep replies in natural paragraphs.' },
