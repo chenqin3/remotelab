@@ -34,8 +34,10 @@ if (args.has('--help') || args.has('-h')) {
 const result = await importExternalSessions();
 console.log(`Scanned ${result.scanned} external session(s).`);
 console.log(`Imported ${result.imported.length} session(s).`);
+console.log(`Removed ${result.removed.length} polluted session(s).`);
 console.log(`Skipped ${result.skipped.length} session(s).`);
 console.log(`Imported transcript history for ${result.historyImported.length} session(s).`);
+console.log(`Rebuilt transcript history for ${result.historyRebuilt.length} session(s).`);
 console.log(`Baselined transcript tracking for ${result.historyBaselined.length} session(s).`);
 console.log(`Skipped transcript history for ${result.historySkipped.length} session(s).`);
 
@@ -57,11 +59,27 @@ if (result.imported.length > 0) {
   }
 }
 
+if (result.removed.length > 0) {
+  console.log('');
+  console.log('Removed polluted imported sessions:');
+  for (const entry of result.removed.slice(0, 20)) {
+    console.log(`- ${entry.updatedAt || 'unknown'}  [${entry.provider}]  ${entry.name || entry.threadId || entry.sessionId}  [${entry.folder || 'unknown'}]`);
+  }
+}
+
 if (result.historyImported.length > 0) {
   console.log('');
   console.log('Most recent transcript imports:');
   for (const entry of result.historyImported.slice(0, 20)) {
     console.log(`- ${entry.updatedAt || entry.createdAt || 'unknown'}  [${entry.provider}]  +${entry.appendedEventCount || entry.eventCount} event(s)  [${entry.folder}]`);
+  }
+}
+
+if (result.historyRebuilt.length > 0) {
+  console.log('');
+  console.log('Rebuilt transcript histories:');
+  for (const entry of result.historyRebuilt.slice(0, 20)) {
+    console.log(`- ${entry.updatedAt || entry.createdAt || 'unknown'}  [${entry.provider}]  ${entry.eventCount} total event(s)  [${entry.folder}]`);
   }
 }
 

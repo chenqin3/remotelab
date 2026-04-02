@@ -3,7 +3,12 @@ import { createReadStream } from 'fs';
 import { readdir } from 'fs/promises';
 import { basename, join } from 'path';
 import { createInterface } from 'readline';
-import { appendEvents, getHistorySnapshot } from './history.mjs';
+import {
+  appendEvents,
+  clearHistory,
+  getHistorySnapshot,
+  replaceHistory,
+} from './history.mjs';
 import { findCodexSessionLog } from './codex-session-metrics.mjs';
 import {
   messageEvent,
@@ -30,6 +35,11 @@ const IMPORT_SOURCE_ID = 'chat';
 const MAX_SESSION_NAME_LENGTH = 96;
 const MAX_DESCRIPTION_LENGTH = 280;
 const SYNTHETIC_TOOL_RESULT_TEXT = 'Completed without a recorded structured result in the source session log.';
+const REMOTELAB_INTERNAL_PROMPT_PREFIXES = [
+  'You are naming a developer session. Be concise and literal.',
+  'You are updating RemoteLab workflow state for a developer session.',
+  'You are updating backend-owned task memory for a RemoteLab session.',
+];
 const IMPORT_PROVIDERS = {
   claude: {
     tool: 'claude',
@@ -88,6 +98,12 @@ function clipText(value, maxChars) {
   const normalized = normalizeInlineText(value);
   if (!normalized || normalized.length <= maxChars) return normalized;
   return `${normalized.slice(0, Math.max(1, maxChars - 3)).trimEnd()}...`;
+}
+
+function isRemoteLabInternalPrompt(value) {
+  const normalized = normalizeMultilineText(value).trim();
+  if (!normalized) return false;
+  return REMOTELAB_INTERNAL_PROMPT_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }
 
 function compareByRecencyDesc(left, right) {
@@ -383,8 +399,22 @@ function normalizeProvider(provider) {
   return getProviderConfig(normalized) ? normalized : '';
 }
 
+function selectImportedPromptText(record) {
+  for (const candidate of [record?.latestUserMessage, record?.firstUserMessage]) {
+    const normalized = normalizeInlineText(candidate);
+    if (!normalized || isRemoteLabInternalPrompt(candidate)) continue;
+    return normalized;
+  }
+  return '';
+}
+
+function isInternalCodexManagementRecord(record) {
+  if (record?.provider !== 'codex') return false;
+  return isRemoteLabInternalPrompt(record?.firstUserMessage) || isRemoteLabInternalPrompt(record?.latestUserMessage);
+}
+
 function buildImportedSessionName(record) {
-  const preferredText = clipText(record.latestUserMessage || record.firstUserMessage || '', MAX_SESSION_NAME_LENGTH);
+  const preferredText = clipText(selectImportedPromptText(record), MAX_SESSION_NAME_LENGTH);
   if (preferredText) return preferredText;
 
   const folderBase = normalizeInlineText(basename(record.folder || ''));
@@ -398,7 +428,7 @@ function buildImportedDescription(record) {
   const providerConfig = getProviderConfig(record.provider);
   const providerLabel = providerConfig?.sourceLabel || 'external session';
   const parts = [`Imported existing ${providerLabel} for resume in RemoteLab.`];
-  const latestUserMessage = clipText(record.latestUserMessage || record.firstUserMessage || '', 180);
+  const latestUserMessage = clipText(selectImportedPromptText(record), 180);
   if (latestUserMessage) {
     parts.push(`Latest user message: ${latestUserMessage}`);
   }
@@ -566,7 +596,7 @@ export async function scanCodexSessions(options = {}) {
     });
     for (const filePath of files) {
       const parsed = await parseCodexSessionFile(filePath);
-      if (parsed) records.push(parsed);
+      if (parsed && !isInternalCodexManagementRecord(parsed)) records.push(parsed);
     }
   }
 
@@ -849,6 +879,19 @@ async function parseHistoryForRecord(record) {
   return parseCodexSessionHistory(record.filePath);
 }
 
+function isImportedCodexSessionMeta(sessionMeta) {
+  if (!(sessionMeta && typeof sessionMeta === 'object')) return false;
+  if (sessionMeta.importedFromCodex === true) return true;
+  return normalizeProvider(sessionMeta.importSourceType) === 'codex'
+    && normalizeInlineText(sessionMeta.sourceName) === IMPORT_PROVIDERS.codex.sourceName;
+}
+
+function isLikelyInternalImportedSessionMeta(sessionMeta) {
+  if (!isImportedCodexSessionMeta(sessionMeta)) return false;
+  if (isRemoteLabInternalPrompt(sessionMeta?.name)) return true;
+  return isRemoteLabInternalPrompt(sessionMeta?.description);
+}
+
 async function syncExternalHistoryCandidate(candidate) {
   const providerConfig = getProviderConfig(candidate.provider);
   const sessionMeta = await findSessionMeta(candidate.sessionId);
@@ -895,6 +938,27 @@ async function syncExternalHistoryCandidate(candidate) {
 
   const importedCount = knownImportedCount ?? 0;
   if (currentSize > importedCount) {
+    if (events.length > importedCount) {
+      await replaceHistory(candidate.sessionId, events, {
+        clearContext: true,
+        clearForkContext: true,
+      });
+      await saveSyncMetadata(candidate.sessionId, candidate, events.length, {
+        touchedUpdatedAt: true,
+      });
+      return {
+        status: 'rebuilt',
+        sessionId: candidate.sessionId,
+        threadId: candidate.threadId,
+        folder: candidate.folder,
+        provider: candidate.provider,
+        createdAt: candidate.createdAt,
+        updatedAt: candidate.updatedAt,
+        eventCount: events.length,
+        replacedEventCount: currentSize,
+        previousImportedCount: importedCount,
+      };
+    }
     return {
       status: 'skipped',
       reason: 'history-diverged',
@@ -949,12 +1013,17 @@ async function syncExternalHistoryCandidate(candidate) {
 async function syncExternalHistoryCandidates(historyCandidates) {
   const historyImported = [];
   const historyBaselined = [];
+  const historyRebuilt = [];
   const historySkipped = [];
 
   for (const candidate of historyCandidates) {
     const result = await syncExternalHistoryCandidate(candidate);
     if (result.status === 'imported') {
       historyImported.push(result);
+      continue;
+    }
+    if (result.status === 'rebuilt') {
+      historyRebuilt.push(result);
       continue;
     }
     if (result.status === 'baselined') {
@@ -966,10 +1035,12 @@ async function syncExternalHistoryCandidates(historyCandidates) {
 
   historyImported.sort(compareByRecencyDesc);
   historyBaselined.sort(compareByRecencyDesc);
+  historyRebuilt.sort(compareByRecencyDesc);
 
   return {
     historyImported,
     historyBaselined,
+    historyRebuilt,
     historySkipped,
   };
 }
@@ -993,10 +1064,42 @@ export async function scanExternalSessions(options = {}) {
 export async function importExternalSessions(options = {}) {
   const discovered = await scanExternalSessions(options);
   const imported = [];
+  const removed = [];
   const skipped = [];
   const historyCandidates = [];
 
   await withSessionsMetaMutation(async (metas, saveSessionsMeta) => {
+    const retainedMetas = [];
+    let changed = false;
+    for (const session of metas) {
+      let shouldRemove = isLikelyInternalImportedSessionMeta(session);
+      let removalReason = shouldRemove ? 'internal-management-thread' : '';
+      let provider = inferProviderFromSession(session);
+      let threadId = '';
+      if (!shouldRemove && isImportedCodexSessionMeta(session)) {
+        const resolvedRecord = await resolveImportedRecordForSession(session, options);
+        shouldRemove = isInternalCodexManagementRecord(resolvedRecord);
+        removalReason = shouldRemove ? 'internal-management-thread' : '';
+      }
+      if (shouldRemove) {
+        provider = provider || 'codex';
+        threadId = normalizeInlineText(session?.codexThreadId);
+        removed.push({
+          sessionId: session.id,
+          provider,
+          threadId,
+          folder: normalizeInlineText(session?.folder),
+          name: normalizeInlineText(session?.name),
+          reason: removalReason,
+          updatedAt: normalizeIsoTimestamp(session?.updatedAt || session?.created || ''),
+        });
+        changed = true;
+        continue;
+      }
+      retainedMetas.push(session);
+    }
+    metas.splice(0, metas.length, ...retainedMetas);
+
     const existingByProviderAndThread = new Map();
     for (const session of metas) {
       const provider = inferProviderFromSession(session);
@@ -1007,7 +1110,6 @@ export async function importExternalSessions(options = {}) {
       existingByProviderAndThread.set(`${provider}:${threadId}`, session);
     }
 
-    let changed = false;
     for (const record of discovered) {
       const providerConfig = getProviderConfig(record.provider);
       const existingSession = existingByProviderAndThread.get(`${record.provider}:${record.threadId}`);
@@ -1095,13 +1197,19 @@ export async function importExternalSessions(options = {}) {
     }
   });
 
+  for (const entry of removed) {
+    await clearHistory(entry.sessionId);
+  }
+
   const historySync = await syncExternalHistoryCandidates(historyCandidates);
 
   imported.sort(compareByRecencyDesc);
+  removed.sort(compareByRecencyDesc);
 
   return {
     scanned: discovered.length,
     imported,
+    removed,
     skipped,
     ...historySync,
   };

@@ -468,7 +468,9 @@ function countExternalImportSkipped(historySkipped = [], reason = "") {
 
 function getExternalImportMetrics(result = {}) {
   const importedSessions = Array.isArray(result?.imported) ? result.imported : [];
+  const removedSessions = Array.isArray(result?.removed) ? result.removed : [];
   const historyImported = Array.isArray(result?.historyImported) ? result.historyImported : [];
+  const historyRebuilt = Array.isArray(result?.historyRebuilt) ? result.historyRebuilt : [];
   const historyBaselined = Array.isArray(result?.historyBaselined) ? result.historyBaselined : [];
   const historySkipped = Array.isArray(result?.historySkipped) ? result.historySkipped : [];
   const appendedEventCount = historyImported.reduce((total, entry) => {
@@ -477,11 +479,15 @@ function getExternalImportMetrics(result = {}) {
   }, 0);
   return {
     importedSessions,
+    removedSessions,
     historyImported,
+    historyRebuilt,
     historyBaselined,
     historySkipped,
     importedSessionCount: importedSessions.length,
+    removedSessionCount: removedSessions.length,
     historyImportedCount: historyImported.length,
+    historyRebuiltCount: historyRebuilt.length,
     historyBaselinedCount: historyBaselined.length,
     appendedEventCount,
     upToDateCount: countExternalImportSkipped(historySkipped, "history-up-to-date"),
@@ -494,7 +500,7 @@ function getExternalImportMetrics(result = {}) {
 function buildExternalImportFeedback(result, { single = false } = {}) {
   const metrics = getExternalImportMetrics(result);
 
-  if (metrics.importedSessionCount > 0 || metrics.historyImportedCount > 0) {
+  if (metrics.importedSessionCount > 0 || metrics.historyImportedCount > 0 || metrics.historyRebuiltCount > 0 || metrics.removedSessionCount > 0) {
     const details = [];
     if (metrics.importedSessionCount > 0) {
       details.push(`${metrics.importedSessionCount} new session${metrics.importedSessionCount === 1 ? "" : "s"}`);
@@ -502,11 +508,17 @@ function buildExternalImportFeedback(result, { single = false } = {}) {
     if (metrics.historyImportedCount > 0) {
       details.push(`${metrics.historyImportedCount} transcript update${metrics.historyImportedCount === 1 ? "" : "s"}`);
     }
+    if (metrics.historyRebuiltCount > 0) {
+      details.push(`${metrics.historyRebuiltCount} transcript rebuild${metrics.historyRebuiltCount === 1 ? "" : "s"}`);
+    }
+    if (metrics.removedSessionCount > 0) {
+      details.push(`${metrics.removedSessionCount} cleaned session${metrics.removedSessionCount === 1 ? "" : "s"}`);
+    }
     if (metrics.appendedEventCount > 0) {
       details.push(`+${metrics.appendedEventCount} event${metrics.appendedEventCount === 1 ? "" : "s"}`);
     }
     return {
-      label: "Imported",
+      label: metrics.historyRebuiltCount > 0 && metrics.importedSessionCount === 0 && metrics.historyImportedCount === 0 ? "Resynced" : "Imported",
       title: details.join(" · "),
     };
   }
@@ -519,6 +531,12 @@ function buildExternalImportFeedback(result, { single = false } = {}) {
   }
 
   if (single) {
+    if (metrics.historyRebuiltCount > 0) {
+      return {
+        label: "Resynced",
+        title: "This linked session had diverged local history, so RemoteLab rebuilt the visible transcript from the current source thread.",
+      };
+    }
     if (metrics.divergedCount > 0) {
       return {
         label: "Skipped",

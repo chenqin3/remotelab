@@ -92,7 +92,9 @@ function broadcastImportedSessionResults(result = {}) {
   const touchedSessionIds = new Set();
   for (const collection of [
     result.imported,
+    result.removed,
     result.historyImported,
+    result.historyRebuilt,
     result.historyBaselined,
   ]) {
     for (const entry of Array.isArray(collection) ? collection : []) {

@@ -415,6 +415,13 @@ async function clearHistoryUnlocked(sessionId) {
   clearSessionCaches(sessionId);
 }
 
+export async function clearHistory(sessionId) {
+  return runSessionMutation(sessionId, async () => {
+    await clearHistoryUnlocked(sessionId);
+    return emptyMeta();
+  });
+}
+
 export async function loadHistory(sessionId, options = {}) {
   const meta = await loadMeta(sessionId);
   const includeBodies = options.includeBodies !== false;
@@ -496,6 +503,22 @@ export async function appendEvent(sessionId, event) {
 
 export async function appendEvents(sessionId, events) {
   return runSessionMutation(sessionId, async () => appendEventsUnlocked(sessionId, events));
+}
+
+export async function replaceHistory(sessionId, events, options = {}) {
+  return runSessionMutation(sessionId, async () => {
+    await clearHistoryUnlocked(sessionId);
+    if (options.clearContext !== false) {
+      await clearContextUnlocked(sessionId);
+    }
+    if (options.clearForkContext !== false) {
+      await clearForkContextUnlocked(sessionId);
+    }
+    if (Array.isArray(events) && events.length > 0) {
+      await appendEventsUnlocked(sessionId, events);
+    }
+    return loadMeta(sessionId);
+  });
 }
 
 export async function readEventsAfter(sessionId, afterSeq = 0, options = {}) {

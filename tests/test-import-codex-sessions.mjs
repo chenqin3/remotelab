@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from 'assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { pathToFileURL } from 'url';
@@ -146,25 +146,81 @@ try {
     },
   );
 
+  const internalSessionPath = join(sessionsRoot, 'rollout-internal.jsonl');
+  writeCodexSessionFile(
+    internalSessionPath,
+    {
+      threadId: 'thread-internal',
+      cwd: projectNew,
+      createdAt: '2026-03-15T18:00:00.000Z',
+      events: [
+        {
+          timestamp: '2026-03-15T18:00:05.000Z',
+          type: 'event_msg',
+          payload: {
+            type: 'user_message',
+            message: 'You are updating RemoteLab workflow state for a developer session.\nChoose the single best durable state after the latest assistant turn.',
+          },
+        },
+      ],
+    },
+  );
+
+  const sessionsPath = join(tempHome, '.config', 'remotelab', 'chat-sessions.json');
+  mkdirSync(dirname(sessionsPath), { recursive: true });
+  writeFileSync(sessionsPath, JSON.stringify([
+    {
+      id: 'preexisting-internal',
+      folder: projectNew,
+      tool: 'codex',
+      appId: 'chat',
+      sourceId: 'chat',
+      sourceName: 'Imported Codex',
+      name: 'You are updating RemoteLab workflow state for a developer session.',
+      description: 'Imported existing Codex thread for resume in RemoteLab.',
+      created: '2026-03-15T18:00:00.000Z',
+      updatedAt: '2026-03-15T18:00:05.000Z',
+      importSourceType: 'codex',
+      importedFromCodex: true,
+      importedExternalPath: internalSessionPath,
+      importedExternalHistoryCount: 1,
+      importedExternalSourceUpdatedAt: '2026-03-15T18:00:05.000Z',
+      importedCodexPath: internalSessionPath,
+      importedCodexHistoryCount: 1,
+      importedCodexSourceUpdatedAt: '2026-03-15T18:00:05.000Z',
+      codexThreadId: 'thread-internal',
+    },
+  ], null, 2), 'utf8');
+
   const { importCodexSessionById, importCodexSessions } = await import(
     pathToFileURL(join(repoRoot, 'chat', 'codex-import.mjs')).href
   );
   const history = await import(
     pathToFileURL(join(repoRoot, 'chat', 'history.mjs')).href
   );
-  const { loadHistory, getHistorySnapshot } = history;
+  const { appendEvents, loadHistory, getHistorySnapshot } = history;
+
+  await appendEvents('preexisting-internal', [{
+    type: 'message',
+    role: 'assistant',
+    content: 'polluted internal history',
+    timestamp: Date.parse('2026-03-15T18:00:05.000Z'),
+  }]);
 
   const firstRun = await importCodexSessions();
   assert.equal(firstRun.scanned, 3);
   assert.equal(firstRun.imported.length, 2);
+  assert.equal(firstRun.removed.length, 1);
+  assert.equal(firstRun.removed[0]?.sessionId, 'preexisting-internal');
   assert.equal(firstRun.skipped.length, 1);
   assert.equal(firstRun.skipped[0]?.reason, 'missing-folder');
   assert.equal(firstRun.historyImported.length, 2);
   assert.equal(firstRun.historySkipped.length, 0);
 
-  const sessionsPath = join(tempHome, '.config', 'remotelab', 'chat-sessions.json');
   const importedSessions = JSON.parse(readFileSync(sessionsPath, 'utf8'));
   assert.equal(importedSessions.length, 2);
+  assert.equal(importedSessions.some((session) => session.id === 'preexisting-internal'), false);
+  assert.equal(existsSync(join(tempHome, '.config', 'remotelab', 'chat-history', 'preexisting-internal')), false);
 
   const byThreadId = new Map(importedSessions.map((session) => [session.codexThreadId, session]));
   const newest = byThreadId.get('thread-new');
@@ -341,6 +397,20 @@ try {
   assert.equal(newestAfterThirdRun?.importedCodexHistoryCount, 11);
   assert.equal(newestAfterThirdRun?.updatedAt, '2026-03-17T03:00:05.000Z');
 
+  await appendEvents(newest.id, [
+    {
+      type: 'status',
+      content: 'local-only marker',
+      timestamp: Date.parse('2026-03-17T03:10:00.000Z'),
+    },
+    {
+      type: 'message',
+      role: 'assistant',
+      content: 'local-only mobile continuation',
+      timestamp: Date.parse('2026-03-17T03:10:05.000Z'),
+    },
+  ]);
+
   writeCodexSessionFile(
     join(sessionsRoot, 'rollout-old.jsonl'),
     {
@@ -374,6 +444,121 @@ try {
     oldestHistoryAfterSingleRun.at(-1)?.content,
     'old thread follow-up from external codex',
   );
+
+  writeCodexSessionFile(
+    join(sessionsRoot, 'rollout-new.jsonl'),
+    {
+      threadId: 'thread-new',
+      cwd: projectNew,
+      createdAt: '2026-03-17T02:00:00.000Z',
+      events: [
+        {
+          timestamp: '2026-03-17T02:10:00.000Z',
+          type: 'event_msg',
+          payload: { type: 'task_started' },
+        },
+        {
+          timestamp: '2026-03-17T02:10:05.000Z',
+          type: 'event_msg',
+          payload: { type: 'user_message', message: 'first request for new thread' },
+        },
+        {
+          timestamp: '2026-03-17T02:40:00.000Z',
+          type: 'event_msg',
+          payload: { type: 'user_message', message: 'latest request for new thread' },
+        },
+        {
+          timestamp: '2026-03-17T02:40:10.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'exec_command',
+            arguments: '{"cmd":"pwd"}',
+            call_id: 'call-test-1',
+          },
+        },
+        {
+          timestamp: '2026-03-17T02:40:20.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'function_call_output',
+            call_id: 'call-test-1',
+            output: 'Chunk ID: test\nProcess exited with code 0\nOutput:\n/tmp/workspace\n',
+          },
+        },
+        {
+          timestamp: '2026-03-17T02:40:25.000Z',
+          type: 'event_msg',
+          payload: { type: 'agent_reasoning', text: '**Planning import**' },
+        },
+        {
+          timestamp: '2026-03-17T02:40:30.000Z',
+          type: 'event_msg',
+          payload: { type: 'agent_message', message: 'imported answer' },
+        },
+        {
+          timestamp: '2026-03-17T02:40:35.000Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              total_token_usage: {
+                input_tokens: 240,
+                output_tokens: 35,
+              },
+              last_token_usage: {
+                input_tokens: 120,
+              },
+              model_context_window: 258400,
+            },
+          },
+        },
+        {
+          timestamp: '2026-03-17T02:40:40.000Z',
+          type: 'event_msg',
+          payload: { type: 'task_complete' },
+        },
+        {
+          timestamp: '2026-03-17T03:00:00.000Z',
+          type: 'event_msg',
+          payload: { type: 'user_message', message: 'new externally added request' },
+        },
+        {
+          timestamp: '2026-03-17T03:00:05.000Z',
+          type: 'event_msg',
+          payload: { type: 'agent_message', message: 'new externally added answer' },
+        },
+        {
+          timestamp: '2026-03-17T03:20:00.000Z',
+          type: 'event_msg',
+          payload: { type: 'user_message', message: 'continued from desktop codex' },
+        },
+        {
+          timestamp: '2026-03-17T03:20:05.000Z',
+          type: 'event_msg',
+          payload: { type: 'agent_message', message: 'desktop codex follow-up answer' },
+        },
+      ],
+    },
+  );
+
+  const rebuiltRun = await importCodexSessions();
+  assert.equal(rebuiltRun.historyImported.length, 0);
+  assert.equal(rebuiltRun.historyRebuilt.length, 1);
+  assert.equal(rebuiltRun.historyRebuilt[0]?.sessionId, newest.id);
+
+  const newestHistoryAfterRebuild = await loadHistory(newest.id);
+  assert.equal(newestHistoryAfterRebuild.at(-2)?.content, 'continued from desktop codex');
+  assert.equal(newestHistoryAfterRebuild.at(-1)?.content, 'desktop codex follow-up answer');
+  assert.equal(
+    newestHistoryAfterRebuild.some((event) => event?.content === 'local-only mobile continuation'),
+    false,
+  );
+
+  const sessionsAfterRebuild = JSON.parse(readFileSync(sessionsPath, 'utf8'));
+  const newestAfterRebuild = sessionsAfterRebuild.find((session) => session.id === newest.id);
+  assert.equal(newestAfterRebuild?.importedCodexHistoryCount, 13);
+  assert.equal(newestAfterRebuild?.updatedAt, '2026-03-17T03:20:05.000Z');
 } finally {
   if (originalIncludeWindowsHomes === undefined) {
     delete process.env.REMOTELAB_IMPORT_INCLUDE_WINDOWS_HOMES;
