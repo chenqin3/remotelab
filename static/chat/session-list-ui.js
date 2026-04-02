@@ -3,6 +3,53 @@ function t(key, vars) {
   return window.remotelabT ? window.remotelabT(key, vars) : key;
 }
 
+function getGroupSessionSortTime(session) {
+  if (typeof getSessionSortTime === "function") {
+    return getSessionSortTime(session);
+  }
+  const stamp = session?.lastEventAt || session?.updatedAt || session?.created || "";
+  const time = new Date(stamp).getTime();
+  return Number.isFinite(time) ? time : 0;
+}
+
+function getSessionGroupLatestSortTime(groupEntry) {
+  const sessions = Array.isArray(groupEntry?.sessions) ? groupEntry.sessions : [];
+  let latest = 0;
+  for (const session of sessions) {
+    const next = getGroupSessionSortTime(session);
+    if (next > latest) latest = next;
+  }
+  return latest;
+}
+
+function compareSessionGroupEntries(a, b) {
+  const timeDiff = getSessionGroupLatestSortTime(b) - getSessionGroupLatestSortTime(a);
+  if (timeDiff) return timeDiff;
+
+  const topSessionA = Array.isArray(a?.sessions) ? (a.sessions[0] || null) : null;
+  const topSessionB = Array.isArray(b?.sessions) ? (b.sessions[0] || null) : null;
+  if (topSessionA && topSessionB && typeof compareClientSessions === "function") {
+    const topDiff = compareClientSessions(topSessionA, topSessionB);
+    if (topDiff) return topDiff;
+  }
+
+  const labelA = typeof a?.label === "string" ? a.label : "";
+  const labelB = typeof b?.label === "string" ? b.label : "";
+  return labelA.localeCompare(labelB);
+}
+
+function buildVisibleSessionGroups(visibleSessions = []) {
+  const groups = new Map();
+  for (const session of Array.isArray(visibleSessions) ? visibleSessions : []) {
+    const groupInfo = getSessionGroupInfo(session);
+    if (!groups.has(groupInfo.key)) {
+      groups.set(groupInfo.key, { ...groupInfo, sessions: [] });
+    }
+    groups.get(groupInfo.key).sessions.push(session);
+  }
+  return [...groups.values()].sort(compareSessionGroupEntries);
+}
+
 function renderSessionList() {
   sessionList.innerHTML = "";
   const pinnedSessions = getVisiblePinnedSessions();
@@ -27,16 +74,10 @@ function renderSessionList() {
     sessionList.appendChild(section);
   }
 
-  const groups = new Map();
-  for (const s of visibleSessions) {
-    const groupInfo = getSessionGroupInfo(s);
-    if (!groups.has(groupInfo.key)) {
-      groups.set(groupInfo.key, { ...groupInfo, sessions: [] });
-    }
-    groups.get(groupInfo.key).sessions.push(s);
-  }
+  const groups = buildVisibleSessionGroups(visibleSessions);
 
-  for (const [groupKey, groupEntry] of groups) {
+  for (const groupEntry of groups) {
+    const groupKey = groupEntry.key;
     const folderSessions = groupEntry.sessions;
     const group = document.createElement("div");
     group.className = "folder-group";
